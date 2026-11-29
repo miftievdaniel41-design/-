@@ -3945,9 +3945,6 @@ function Lab.notice(text)
         end
     end
 end
-function Lab.isSafe(position)
-    return Lab.spawn and horizontal(position, Lab.spawn.Position) < 18
-end
 function Lab.canUse(player, part)
     local profile = Progress.profiles[player]
     local character, humanoid, root = characterParts(player)
@@ -4045,99 +4042,670 @@ function Lab.pose(actor, moving)
     local stride = moving and math.sin(Lab.clock * (actor.monster and 5 or 7)) * 0.4 or 0
     for _, limb in ipairs(actor.limbs) do limb.part.CFrame = frame * CFrame.new(limb.at) * CFrame.Angles(stride * limb.sign, 0, 0) end
 end
-function Lab.release(player)
-    if Lab.state ~= "idle" then Progress.notice(Progress.profiles[player], "Эксперимент уже запускался. Сначала восстанови комплекс синей кнопкой."); return end
-    Lab.state = "monster"
-    Lab.releasePrompt.Enabled = false
-    Lab.awarded = {}
-    local door = Lab.map:FindFirstChild("TestCellDoor", true)
-    if door then Lab.breakPart(door, Lab.origin + V(0, 10, -30)) end
-    Lab.monster = Lab.actor("Object13", Lab.origin + V(0, 0.5, -30), true)
-    Lab.monster.nextSmash = 0
-    Lab.monster.model:SetAttribute("Health", Lab.monster.hp)
-    Lab.notice("Объект-13 освобождён! Бегите к капсулам по зелёной дорожке.")
+-- ==========================================================================
+-- МЕГА-ЛАБОРАТОРИЯ: живое ограждение, тревога, монстр-гость, полиция и ядерная эвакуация.
+-- Комплекс неуязвим: монстр бьёт снаружи, стёкла трескаются, тревога горит красным.
+-- ==========================================================================
+Lab.module = {
+    safeRadius = 190, monsterRadius = 88, smashMin = 2.2, smashMax = 3.4,
+    rocketDelay = 3, rocketSpeed = 95, blastRadius = 170
+}
+function Lab.alert(kind, text)
+    local previous = Lab.alarm and Lab.alarm.kind
+    Lab.alarmLevel = (Lab.alarmLevel or 0) + 1
+    Lab.alarmKind = kind
+    Lab.alarm = {kind = kind, text = text, at = Lab.clock}
+    if kind ~= "monster" then Lab.monsterSeen = false end
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player:GetAttribute("BlueMode") ~= "classic" then refreshHUD(player, true) end
+    end
+    if previous ~= kind then
+        local prefixes = {monster = "[ТРЕВОГА 1] ", breach = "[ТРЕВОГА 2] ", police = "[ТРЕВОГА 3] ", nuke = "[ТРЕВОГА 4] "}
+        Lab.notice((prefixes[kind] or "[ТРЕВОГА] ") .. text)
+    end
+    if Lab.alarmLabel and Lab.alarmLabel.Parent then
+        local titles = {monster = "ТРЕВОГА 1 / ШОРОХ ЗА ПЕРИМЕТРОМ", breach = "ТРЕВОГА 2 / ОКНО ПРОБИТО", police = "ТРЕВОГА 3 / ПОЛИЦИЯ ВЫЗВАНА", nuke = "ТРЕВОГА 4 / ПРОТОКОЛ «ПЕПЕЛ»", clear = "ТРЕВОГА СНЯТА"}
+        Lab.alarmLabel.Text = titles[kind] or "ТРЕВОГА"
+    end
+    return text
 end
-function Lab.hitMonster(amount)
-    local monster = Lab.monster
-    if not monster or monster.hp <= 0 then return end
-    monster.hp = math.max(0, monster.hp - amount)
-    monster.model:SetAttribute("Health", monster.hp)
-    if monster.heading then monster.heading.Text = "ОБЪЕКТ-13 / " .. math.ceil(monster.hp) .. " HP" end
-    if monster.hp > 0 then return end
-    Lab.state, Lab.policeState = "secured", "secured"
-    Lab.notice("Полиция уничтожила монстра. Комплекс под охраной; космические капсулы продолжают полёт.")
-    for _, p in ipairs(monster.model:GetDescendants()) do
-        if p:IsA("BasePart") then
-            p.Anchored = false; p.CanCollide, p.CanTouch, p.CanQuery = false, false, false
-            p.AssemblyLinearVelocity = V(rng:NextNumber(-5, 5), 4, rng:NextNumber(-5, 5))
-            TweenService:Create(p, TweenInfo.new(3), {Transparency = 1}):Play()
+function Lab.sensor(kind, text, cooldown, force)
+    Lab.sensors = Lab.sensors or {}
+    local at = Lab.sensors[kind]
+    if not force and at and Lab.clock - at < (cooldown or 0) then return false end
+    Lab.sensors[kind] = Lab.clock
+    Lab.alert(kind, text)
+    return true
+end
+function Lab.tickAlarm(dt)
+    if not Lab.alarm then return end
+    local step = Lab.alarmKind == "police" and 0.42 or (Lab.alarmKind == "nuke" and 0.18 or 1.08)
+    Lab.lampStep = (Lab.lampStep or 0) + dt
+    if Lab.lampStep < step then return end
+    Lab.lampStep = 0
+    Lab.lampOn = not Lab.lampOn
+    local lit = Lab.lampOn
+    local hot = Lab.alarmKind ~= "monster"
+    local onColor, offColor = hot and C(255, 74, 52) or C(255, 34, 26), C(70, 18, 16)
+    for _, lamp in ipairs(Lab.alarmLamps or {}) do
+        if lamp.Parent then
+            lamp.Color = lit and onColor or offColor
+            lamp.Material = lit and Enum.Material.Neon or Enum.Material.Glass
+            local light = lamp:FindFirstChildOfClass("PointLight")
+            if light then light.Enabled = lit end
         end
     end
-    Debris:AddItem(monster.model, 3.2)
-end
-function Lab.updateMonster(dt)
+    for _, strip in ipairs(Lab.alarmStrips or {}) do
+        if strip.Parent then strip.Color = lit and onColor or offColor end
+    end
+    for _, glow in ipairs(Lab.lampGlow or {}) do if glow.Parent then glow.Enabled = lit end end
+    if Lab.coreLight and Lab.coreLight.Parent then Lab.coreLight.Color = lit and C(255, 92, 62) or C(109, 236, 190) end
+    if Lab.siren and Lab.siren.Parent then Lab.siren.Transparency = lit and 0.05 or 0.45 end
+    if Lab.monsterSeen and Lab.shieldBall and Lab.shieldBall.Parent then
+        Lab.shieldBall.Transparency = lit and 0.42 or 0.58
+        Lab.shieldBall.Color = lit and C(255, 96, 78) or C(138, 214, 255)
+    end
     local monster = Lab.monster
-    if not monster or monster.hp <= 0 or not monster.model.Parent then return end
+    if monster and monster.model.Parent and monster.body then
+        if Lab.alarmKind == "monster" then monster.body.Text = "Что-то живое за стеклом. Спрячься в бункере!"
+        elseif Lab.alarmKind == "police" then monster.body.Text = "Полиция стреляет. Оно съест их — беги в ракету."
+        else monster.body.Text = "Протокол «Пепел». Беги в ракету, база обречена." end
+    end
+end
+function Lab.playSound(position, soundId, volume, speed, range, decay)
+    local holder = Instance.new("Part")
+    holder.Name = "LabSoundEmitter"
+    holder.Anchored = true
+    holder.CanCollide, holder.CanTouch, holder.CanQuery = false, false, false
+    holder.Transparency = 1
+    holder.Size = V(1, 1, 1)
+    holder.Position = position
+    holder.Parent = Lab.effectsFolder
+    local sound = Instance.new("Sound")
+    sound.SoundId, sound.Volume, sound.PlaybackSpeed, sound.RollOffMaxDistance = soundId, volume or 0.6, speed or 1, range or 420
+    sound.RollOffMinDistance, sound.RollOffMode = 18, Enum.RollOffMode.Inverse
+    sound.Parent = holder
+    sound:Play()
+    Debris:AddItem(holder, decay or 6)
+    return sound
+end
+local function labRayFilter()
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Include
+    params.FilterDescendantsInstances = {Lab.map}
+    return params
+end
+function Lab.onGround(position)
+    local hit = workspace:Raycast(position + V(0, 8, 0), V(0, -44, 0), labRayFilter())
+    return hit and hit.Position or position + V(0, 0.5, 0)
+end
+function Lab.onRoof(root)
+    if not root then return false end
+    local hit = workspace:Raycast(root.Position + V(0, 2, 0), V(0, -180, 0), labRayFilter())
+    return hit and (root.Position.Y - hit.Position.Y) > 1.6 or false
+end
+function Lab.classify(p)
+    if not p or not p.Parent or not p.Anchored then return "core" end
+    if p:GetAttribute("LabCore") or p:GetAttribute("LabAnchor") or p:GetAttribute("LabDoor") or p:GetAttribute("LabAlarmLamp") or p:GetAttribute("LabSiren") or p:GetAttribute("LabHazard") or p:GetAttribute("LabRocket") or p:GetAttribute("LabOuterShield") then return "core" end
+    if horizontal(p.Position, Lab.origin) > Lab.module.monsterRadius then return "outer" end
+    if p:GetAttribute("LabBreakable") then return "breakable" end
+    if p:GetAttribute("LabWindow") then return "window" end
+    return "core"
+end
+function Lab.glitch(p, color)
+    if not p.Parent then return end
+    local anchored, collide, transparency, tint = p.Anchored, p.CanCollide, p.Transparency, p.Color
+    p.Anchored = false
+    pcall(function() p:SetNetworkOwner(nil) end)
+    p.AssemblyLinearVelocity = V(rng:NextNumber(-6, 6), rng:NextNumber(1.5, 5), rng:NextNumber(-6, 6))
+    p.AssemblyAngularVelocity = V(rng:NextNumber(-1.2, 1.2), rng:NextNumber(-1.2, 1.2), rng:NextNumber(-1.2, 1.2))
+    p.CanCollide = false
+    TweenService:Create(p, TweenInfo.new(0.35), {Transparency = 1}):Play()
+    if color then p.Color = color end
+    task.delay(0.7, function()
+        if not p.Parent then return end
+        p:ClearAllChildren()
+        p.AssemblyLinearVelocity, p.AssemblyAngularVelocity = V(0, 0, 0), V(0, 0, 0)
+        p.Anchored, p.CanCollide, p.Transparency, p.Color = anchored, collide, transparency, tint
+    end)
+end
+function Lab.impact(position, color)
+    local size = rng:NextNumber(0.16, 0.6)
+    local mark = Lab.part(Lab.effectsFolder, "WindowCrack", V(size, size, size), CFrame.new(position + V(0, rng:NextNumber(-1, 1), 0)), color or C(224, 238, 255), Enum.Material.Neon)
+    mark.Shape = Enum.PartType.Ball
+    mark.Transparency = 0.45
+    TweenService:Create(mark, TweenInfo.new(0.9), {Transparency = 1}):Play()
+    Debris:AddItem(mark, 1)
+end
+function Lab.sparks(position, count, color)
+    for _ = 1, count or 10 do
+        local spark = Lab.part(Lab.effectsFolder, "Spark", V(0.16, 0.16, 0.16), CFrame.new(position), color or C(255, 158, 96), Enum.Material.Neon)
+        spark.Anchored = false
+        pcall(function() spark:SetNetworkOwner(nil) end)
+        spark.AssemblyLinearVelocity = V(rng:NextNumber(-22, 22), rng:NextNumber(6, 25), rng:NextNumber(-22, 22))
+        Debris:AddItem(spark, 1.3)
+    end
+end
+function Lab.shake(position, magnitude, duration)
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player:GetAttribute("BlueMode") == "laboratory" then
+            local _, _, root = characterParts(player)
+            if root then
+                local distance = math.min((root.Position - position).Magnitude, Lab.module.safeRadius)
+                local strength = math.clamp(magnitude * (1 - distance / Lab.module.safeRadius), 0, 0.9)
+                if strength > 0.04 then
+                    player:SetAttribute("BlueShake", math.max(strength, player:GetAttribute("BlueShake") or 0))
+                    player:SetAttribute("BlueShakeUntil", os.clock() + (duration or 0.4))
+                end
+            end
+        end
+    end
+end
+function Lab.setCombo(enabled)
+    Lab.comboActive = enabled and true or false
+    if not enabled then Lab.comboState = nil; return end
+    Lab.comboState = {started = Lab.clock, bars = {}, hud = {at = -10, value = ""}}
+    for _ = 1, 4 do
+        local bar = Lab.part(Lab.effectsFolder, "ComboBar", V(0.14, 64, 14), CFrame.new(Lab.origin + V(0, 76, 0)), C(255, 38, 26), Enum.Material.Neon)
+        bar.Transparency = 0.72
+        table.insert(Lab.comboState.bars, bar)
+    end
+    Lab.playSound(Lab.origin + V(0, 24, 0), "rbxassetid://6446539151", 0.5, 1, 520, 9)
+end
+function Lab.band(nx, nz)
+    local top, near = 98, math.huge
+    for _, bar in ipairs(Lab.comboState and Lab.comboState.bars or {}) do
+        if bar.Parent then
+            local point = bar.CFrame:PointToObjectSpace(V(Lab.origin.X + nx, Lab.origin.Y + 4, Lab.origin.Z + nz))
+            local distance = math.abs(point.Z)
+            if distance < near then near, top = distance, point.Y end
+        end
+    end
+    return top, near
+end
+function Lab.updateCombo()
+    local combo = Lab.comboState
+    if not combo then return end
+    local heading = math.sin(combo.started * 0.42) * 0.7 + math.sin(combo.started * 0.17) * 0.5
+    local nx, nz = math.sin(heading), math.cos(heading)
+    local cx, cz = nx * 16, nz * 16
+    for index, bar in ipairs(combo.bars) do
+        if bar.Parent then
+            local offset = V(cx, 0, cz) + V(-nz, 0, nx) * ((index - 2.5) * 21) + V(0, 78, 0)
+            bar.CFrame = CFrame.lookAt(Lab.origin + offset, Lab.origin + V(cx, 0, cz) + V(0, 78, 0))
+        end
+    end
+    local height, depth = Lab.band(0, 0)
+    local zone = depth < 5.5 and "на линии огня!" or (depth < 30 and "зона обстрела кольца" or "вне обстрела")
+    if Lab.clock - combo.hud.at > 0.4 then
+        combo.hud = {at = Lab.clock, value = string.format("ПОЛИЦИЯ | %s | щит %d%%", zone, math.floor((Lab.shield or 0) * 100))}
+        for _, player in ipairs(Players:GetPlayers()) do
+            if player:GetAttribute("BlueMode") == "laboratory" then refreshHUD(player) end
+        end
+    end
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player:GetAttribute("BlueMode") == "laboratory" then
+            local _, humanoid, root = characterParts(player)
+            if root and humanoid and not Lab.isSafe(root.Position) and math.abs(root.Position.Y - Lab.origin.Y) < 12 then
+                if depth < 4.5 then
+                    humanoid.Health = math.max(0, humanoid.Health - 28)
+                    Lab.shake(root.Position, 0.35, 0.3)
+                elseif depth < 15 then
+                    humanoid.Health = math.max(0, humanoid.Health - 6)
+                end
+            end
+        end
+    end
+end
+function Lab.isSafe(position)
+    if Lab.rocket then return (position - Lab.rocket.origin).Magnitude < 26 end
+    return Lab.spawn ~= nil and horizontal(position, Lab.spawn.Position) < 18
+end
+function Lab.buildMonster(position)
+    local monster = Lab.actor("Object13", position, true)
+    -- ── объект неуязвим для полиции, но HP конечное, чтобы HUD и пакет не показывали inf ──
+    monster.invulnerable = true
+    monster.hp = math.max(1, tonumber(Lab.health) or (CONFIG.lab.monsterHealth or 560))
+    Lab.health = monster.hp
+    monster.model:SetAttribute("Health", monster.hp)
+    if monster.heading then monster.heading.Text = "ОБЪЕКТ-13 / НЕУЯЗВИМ" end
+    if monster.body then monster.body.Text = "Что-то живое за стеклом. Спрячься в бункере!" end
+    return monster
+end
+function Lab.activateShelter(player, humanoid, root, profile)
+    player:SetAttribute("BlueSheltered", true)
+    player:SetAttribute("BlueShelterUntil", Lab.clock + 8)
+    local target = Lab.spawn.Position + V(rng:NextNumber(-3, 3), 3.2, rng:NextNumber(-2, 2))
+    local character = player.Character
+    if character then character:PivotTo(CFrame.lookAt(target, Lab.origin + V(-40, 3, 40))) end
+    local mask = Instance.new("Folder")
+    mask.Name = "LabProtectionMask"
+    mask:SetAttribute("BlueEquipment", true)
+    mask.Parent = character
+    Lab.notice("[ПРОТОКОЛ 7] " .. player.DisplayName .. " надел маску. Монстр теряет цель и уходит к стеклу.")
+    if profile then Progress.notice(profile, "Маска надета. 8 секунд монстр тебя не видит.") end
+    refreshHUD(player, true)
+end
+function Lab.recoverShelter(player)
+    player:SetAttribute("BlueSheltered", nil)
+    player:SetAttribute("BlueShelterUntil", nil)
+    local character = player.Character
+    local mask = character and character:FindFirstChild("LabProtectionMask")
+    if mask then mask:Destroy() end
+end
+function Lab.windowPoint(player)
+    local candidates = {}
+    for _, p in ipairs(Lab.windows or {}) do
+        if p.Parent and p:GetAttribute("LabWindow") then table.insert(candidates, p) end
+    end
+    if #candidates == 0 then return Lab.origin + V(0, 4, 30) end
+    local chosen = candidates[rng:NextInteger(1, #candidates)]
+    if player then
+        local _, _, root = characterParts(player)
+        if root then
+            local best, bestDistance = chosen, math.huge
+            for _, p in ipairs(candidates) do
+                local distance = (p.Position - root.Position).Magnitude
+                if distance < bestDistance then best, bestDistance = p, distance end
+            end
+            chosen = best
+        end
+    end
+    local normal = chosen.Position - Lab.origin
+    normal = V(normal.X, 0, normal.Z)
+    normal = normal.Magnitude > 0.1 and normal.Unit or V(0, 0, 1)
+    return chosen.Position + normal * 5.5
+end
+function Lab.updateThreats()
+    if Lab.state ~= "monster" or not Lab.laboratory then return end
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player:GetAttribute("BlueMode") == "laboratory" and player:GetAttribute("BlueSheltered") and Lab.clock > (player:GetAttribute("BlueShelterUntil") or 0) then Lab.recoverShelter(player) end
+    end
+    if Lab.rocket then Lab.updateRocket() end
+    local monster = Lab.monster
+    if not monster then
+        local at = Lab.origin + V(math.sin(Lab.clock * 0.33) * (Lab.module.monsterRadius - 4), 4, 16 + math.cos(Lab.clock * 0.41) * (Lab.module.monsterRadius - 4))
+        monster = Lab.buildMonster(at)
+        Lab.monster = monster
+        Lab.sensor("monster", "Сенсоры поймали шорох за периметром. Мониторы показывают силуэт у стекла.", 0, false)
+    end
+    if not monster.model.Parent then Lab.monster = nil; return end
+    local watched = false
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player:GetAttribute("BlueMode") == "laboratory" then
+            local _, humanoid, root = characterParts(player)
+            if root and humanoid and math.abs(root.Position.Y - Lab.origin.Y) < 26 and horizontal(root.Position, Lab.origin) < 190 then watched = true end
+        end
+    end
+    local origin = Lab.origin + V(0, 4, 6)
+    local away = V(monster.position.X - origin.X, monster.position.Y - origin.Y, monster.position.Z - origin.Z)
+    local dir = away.Magnitude > 0.1 and away.Unit or V(0, 0, 1)
+    if Lab.clock >= (monster.nextSmash or 0) then
+        monster.nextSmash = Lab.clock + (rng:NextNumber(Lab.module.smashMin, Lab.module.smashMax))
+        monster.facing = dir
+        Lab.shake(monster.position, 0.5, 0.45)
+        Lab.playSound(monster.position, "rbxassetid://6446539151", 0.4, 0.92, 320, 2)
+        if rng:NextNumber() < 0.5 then
+            local texts = {
+                "Внешнее ограждение не поддаётся. Монстр бьёт по бетону внешнего кольца.",
+                "Ограждение держит. Комплекс не пробить, пока стоит внешний барьер.",
+                "Удар отскочил от брони. Лаборатории ничего не будет."
+            }
+            Lab.sensor("barrier", texts[rng:NextInteger(1, #texts)], 3, false)
+        else
+            local nearest = nil
+            for _, p in ipairs(Lab.windows or {}) do
+                if p.Parent and (not nearest or (p.Position - monster.position).Magnitude < (nearest.Position - monster.position).Magnitude) then nearest = p end
+            end
+            if nearest then Lab.impact(nearest.Position + V(rng:NextNumber(-2, 2), rng:NextNumber(-2, 2), rng:NextNumber(-2, 2)), C(255, 116, 96)) end
+            Lab.sparks(monster.position + V(0, 7, 0), 6, C(255, 190, 120))
+            Lab.sensor("window", "Монстр стучит в окно. Стекло трещит, но не ломается.", 4, false)
+        end
+    end
     local target, best = nil, math.huge
     for _, player in ipairs(Players:GetPlayers()) do
-        if player:GetAttribute("BlueMode") == "laboratory" and not player:GetAttribute("BlueInCapsule") then
-            local character, humanoid, root = characterParts(player)
-            if character and not Lab.isSafe(root.Position) and math.abs(root.Position.Y - Lab.origin.Y) < 60 then
-                local distance = horizontal(root.Position, monster.position)
-                if distance < best and distance < 170 then target, best = {player = player, humanoid = humanoid, root = root, position = root.Position}, distance end
+        if player:GetAttribute("BlueMode") == "laboratory" and not player:GetAttribute("BlueSheltered") and not player:GetAttribute("BlueInCapsule") then
+            local _, humanoid, root = characterParts(player)
+            if root and humanoid and not Lab.isSafe(root.Position) then
+                local distance = (root.Position - monster.position).Magnitude
+                if distance < best then
+                    target, best = {player = player, humanoid = humanoid, root = root, position = root.Position, kind = "player"}, distance
+                end
             end
         end
     end
-    for _, officer in ipairs(Lab.officers) do
+    for _, officer in ipairs(Lab.officers or {}) do
         if officer.hp > 0 and officer.model.Parent then
-            local distance = horizontal(officer.position, monster.position)
-            if distance < best + 4 then target, best = {officer = officer, position = officer.position}, distance end
+            local distance = (officer.position - monster.position).Magnitude
+            if distance < best then
+                target, best = {position = officer.position, kind = "officer", officer = officer}, distance
+            end
         end
     end
-    if not target then
-        local destination = monster.wander
-        if not destination or horizontal(destination, monster.position) < 5 then
-            local options = {}
-            for _, p in ipairs(Lab.breakables) do if p.Parent and p.Anchored then table.insert(options, p) end end
-            destination = #options > 0 and options[rng:NextInteger(1, #options)].Position or Lab.origin + V(math.sin(Lab.clock * 0.1) * 35, 0, -10)
-            monster.wander = destination
+    if not Lab.monsterSeen and not Lab.rocket then
+        for _, player in ipairs(Players:GetPlayers()) do
+            if player:GetAttribute("BlueMode") == "laboratory" then
+                local _, humanoid, root = characterParts(player)
+                if root and humanoid and not Lab.isSafe(root.Position) and not player:GetAttribute("BlueInCapsule") and horizontal(root.Position, Lab.origin) > Lab.module.monsterRadius + 6 then
+                    Lab.monsterSeen = true
+                    Lab.alert("monster", "Игрок вышел за периметр. Объект-13 увидел силуэт у стекла.")
+                    Lab.setCombo(true)
+                end
+            end
         end
-        target = {position = destination}
     end
-    local delta = V(target.position.X - monster.position.X, 0, target.position.Z - monster.position.Z)
-    if delta.Magnitude > 0.1 then
+    if Lab.clock - (Lab.monsterVisitAt or -10) > 10 then
+        Lab.monsterVisitAt = Lab.clock
+        local nearest, nearestDistance = nil, math.huge
+        for _, player in ipairs(Players:GetPlayers()) do
+            if player:GetAttribute("BlueMode") == "laboratory" then
+                local _, humanoid, root = characterParts(player)
+                if root and humanoid then
+                    local distance = (root.Position - monster.position).Magnitude
+                    if distance < nearestDistance then nearest, nearestDistance = player, distance end
+                end
+            end
+        end
+        Lab.windowVisits = (Lab.windowVisits or 0) + 1
+        monster.wander = nearest and Lab.windowPoint(nearest) or Lab.windowPoint(nil)
+        monster.windowVisit = true
+        task.delay(1.15, function()
+            if Lab.state ~= "monster" or not monster.model.Parent then return end
+            for _, p in ipairs(Lab.windows or {}) do
+                if p.Parent and p:GetAttribute("LabWindow") and horizontal(p.Position, monster.position) < 11 then
+                    Lab.impact(p.Position + V(rng:NextNumber(-1.6, 1.6), rng:NextNumber(-1.4, 1.4), rng:NextNumber(-1.6, 1.6)), C(255, 116, 96))
+                end
+            end
+            Lab.playSound(monster.position, "rbxassetid://6446539151", 0.42, 0.96, 300, 2)
+            Lab.shake(monster.position, 0.22, 0.3)
+            local messages = {"Монстр стучит в окно. Стекло трещит, но не ломается.", "В окно стучат снаружи. Надень маску и беги в бункер!", "Стекло в оранжевых трещинах, но комплекс не сдаётся."}
+            Lab.sensor("window", messages[rng:NextInteger(1, #messages)], 4, false)
+        end)
+    end
+    if monster.windowVisit and target and target.kind == "player" then
+        local inside = math.abs(target.position.X - Lab.origin.X) < 48 and math.abs(target.position.Z - Lab.origin.Z) < 62
+        if not inside then
+            if Lab.onRoof(target.root) then
+                Progress.notice(Progress.profiles[target.player], "Монстр не достаёт до крыши. Спустись, надень маску и спрячься в бункере.")
+            elseif Lab.clock >= (monster.nextAttack or 0) then
+                monster.nextAttack = Lab.clock + 1.2
+                target.player:SetAttribute("BlueShake", 0.4)
+                target.player:SetAttribute("BlueShakeUntil", os.clock() + 0.4)
+                Progress.notice(Progress.profiles[target.player], "Монстр дотянулся до окна и задел тебя. Маска в бункере — вход рядом с капсулами.")
+            end
+        end
+    end
+    local goal
+    if Lab.rocket then goal = Lab.rocket.origin + V(-6, 0, 16)
+    elseif target then goal = target.position
+    elseif watched then goal = Lab.windowPoint(nil)
+    else
+        monster.orbitAngle = (monster.orbitAngle or 0) + 0.03
+        goal = Lab.origin + V(math.cos(monster.orbitAngle) * (Lab.module.monsterRadius - 2), 4, 6 + math.sin(monster.orbitAngle) * (Lab.module.monsterRadius - 2))
+    end
+    local delta = V(goal.X - monster.position.X, 0, goal.Z - monster.position.Z)
+    local speed = Lab.rocket and 24 or (target and 15 or 9.5)
+    if delta.Magnitude > 0.5 then
         monster.facing = delta.Unit
-        local nextPosition = monster.position + delta.Unit * math.min(CONFIG.lab.monsterSpeed * dt, delta.Magnitude)
-        if not Lab.isSafe(nextPosition) then
-            local localPoint = nextPosition - Lab.origin
-            monster.position = Lab.origin + V(math.clamp(localPoint.X, -97, 97), 0.5, math.clamp(localPoint.Z, -78, 86))
+        monster.position = monster.position + delta.Unit * math.min(speed * 0.1, delta.Magnitude)
+    end
+    -- Комплекс неуязвим: Объект-13 остаётся снаружи стеклянного купола, сколько бы ни злился.
+    local fromCenter = monster.position - Lab.origin
+    local flat = V(fromCenter.X, 0, fromCenter.Z)
+    local limit = Lab.module.monsterRadius
+    if flat.Magnitude < limit then
+        local outward = flat.Magnitude > 0.1 and flat.Unit or V(0, 0, 1)
+        monster.position = Lab.origin + V(outward.X * limit, 4, outward.Z * limit)
+    end
+    Lab.pose(monster, delta.Magnitude > 2)
+end
+function Lab.updateRocket()
+    local rocket = Lab.rocket
+    if not rocket or rocket.state ~= "launch" then return end
+    local elapsed = Lab.clock - (rocket.launchAt or Lab.clock)
+    local height
+    if elapsed < 1.4 then height = elapsed * 7
+    else
+        local t = elapsed - 1.4
+        height = 9.8 + t * 34 + t * t * Lab.module.rocketSpeed
+    end
+    if rocket.model.Parent then
+        rocket.model:PivotTo(CFrame.lookAt(rocket.origin + V(math.sin(elapsed * 0.7) * 1.5, height, math.cos(elapsed * 0.5) * 1.5), rocket.origin + V(0, height + 85, -3)))
+    end
+    for player in pairs(Lab.escapePlayers or {}) do
+        if player.Parent == Players and player.Character then
+            player.Character:PivotTo(CFrame.new(rocket.origin + V(0, height + 4, 0)))
         end
     end
-    Lab.pose(monster, delta.Magnitude > 3)
-    if Lab.clock >= monster.nextSmash then
-        monster.nextSmash = Lab.clock + 0.75
-        Lab.smash(monster.position + V(0, 14, 0), 19, 5)
+    if elapsed > 1.2 then
+        for _ = 1, 3 do
+            local flame = Lab.part(Lab.effectsFolder, "RocketFlame", V(5, 5, 5), CFrame.new(rocket.origin + V(rng:NextNumber(-2, 2), height + rng:NextNumber(-6, 6), rng:NextNumber(-2, 2))), C(255, 166, 76), Enum.Material.Neon)
+            flame.Shape = Enum.PartType.Ball
+            flame.Transparency = 0.35
+            TweenService:Create(flame, TweenInfo.new(0.6), {Transparency = 1, Size = V(13, 13, 13)}):Play()
+            Debris:AddItem(flame, 0.7)
+        end
     end
-    if best < 7 and Lab.clock >= monster.nextAttack then
-        monster.nextAttack = Lab.clock + 1.1
-        if target.player and target.root.Parent and math.abs(target.root.Position.Y - monster.position.Y) < 22 then
-            target.humanoid:TakeDamage(70)
-            local profile = Progress.profiles[target.player]
-            if profile then Progress.notice(profile, "Монстр рядом! Прыгай в капсулу и нажми E.") end
-        elseif target.officer then
-            target.officer.hp = math.max(0, target.officer.hp - 38)
-            if target.officer.hp == 0 then
-                for _, p in ipairs(target.officer.model:GetDescendants()) do if p:IsA("BasePart") then TweenService:Create(p, TweenInfo.new(1), {Transparency = 1}):Play() end end
-                Debris:AddItem(target.officer.model, 1.1)
+    if elapsed > 2.6 and not rocket.dropped then
+        rocket.dropped = true
+        for player in pairs(Lab.escapePlayers or {}) do
+            if player.Parent == Players then
+                player:SetAttribute("BlueLaunchRocket", true)
+                player:SetAttribute("BlueLaunch", elapsed)
+                local profile = Progress.profiles[player]
+                if profile then Progress.notice(profile, "Ракета отделилась от комплекса. База остаётся позади.") end
+            end
+        end
+        Lab.dropNuke()
+    end
+    if rocket.dropped and Lab.nuke and Lab.nuke.state == "falling" then
+        local progress = math.clamp((Lab.clock - (Lab.nuke.dropped or Lab.clock)) / 7, 0, 1)
+        for player in pairs(Lab.escapePlayers or {}) do
+            if player.Parent == Players then
+                player:SetAttribute("BlueNukeProgress", progress)
+                player:SetAttribute("BlueLaunch", elapsed)
+                refreshHUD(player)
+            end
+        end
+    end
+    if elapsed > 3.1 and not rocket.spaceSent then
+        rocket.spaceSent = true
+        local saved = {}
+        for player in pairs(Lab.escapePlayers or {}) do table.insert(saved, player) end
+        for _, player in ipairs(saved) do
+            if player.Parent == Players then
+                local profile = Progress.profiles[player]
+                if profile and profile.ready and not profile.closing then Progress.reward(profile, 80, 65); Progress.notice(profile, "Спасение ракетой: +80 монет, +65 XP.") end
+            end
+        end
+        Lab.endAll()
+        for _, player in ipairs(saved) do
+            if player.Parent == Players then
+                player:SetAttribute("BlueLaunchRocket", nil)
+                player:SetAttribute("BlueNukeProgress", nil)
+                player:SetAttribute("BlueMode", "classic")
+                player:SetAttribute("BlueInCapsule", false)
+                player:SetAttribute("BlueFlightName", nil)
+                player.RespawnLocation = spawn
+                player:LoadCharacter()
             end
         end
     end
 end
-function Lab.car(index)
+function Lab.boardRocket(player)
+    if not Lab.rocket or not Lab.escapePlayers then return end
+    if Lab.escapePlayers[player] then return end
+    Lab.escapePlayers[player] = true
+    player:SetAttribute("BlueLaunchRocket", true)
+    player:SetAttribute("BlueLaunch", math.max(0, Lab.clock - (Lab.rocket.launchAt or Lab.clock)))
+    player:SetAttribute("BlueMode", "space")
+    player:SetAttribute("BlueInCapsule", true)
+    player:SetAttribute("BlueFlightName", "Ракета спасения")
+    local character = player.Character
+    if character then character:PivotTo(CFrame.new(Lab.rocket.origin + V(0, 4, 0))) end
+    local profile = Progress.profiles[player]
+    if profile then Progress.notice(profile, "Ты в ракете. Старт через " .. math.max(1, math.ceil(Lab.module.rocketDelay - (Lab.clock - (Lab.rocket.createdAt or Lab.clock)))) .. " сек.") end
+    refreshHUD(player, true)
+end
+function Lab.launchRocket()
+    local rocket = Lab.rocket
+    if not rocket or rocket.state ~= "ready" then return end
+    rocket.state, rocket.launchAt = "launch", Lab.clock
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player:GetAttribute("BlueMode") == "laboratory" then Lab.boardRocket(player) end
+    end
+    Lab.playSound(rocket.origin, "rbxassetid://138186576", 0.8, 0.7, 700, 9)
+    Lab.shake(rocket.origin, 0.5, 6)
+end
+function Lab.dropNuke()
+    local nuke = Lab.nuke
+    if not nuke or nuke.state ~= "falling" then return end
+    Lab.playSound(Lab.origin + V(0, 40, 0), "rbxassetid://9119781408", 1, 1, 1400, 12)
+end
+function Lab.nukeStep(dt)
+    local nuke = Lab.nuke
+    if not nuke or nuke.state ~= "falling" then return end
+    local progress = math.clamp((Lab.clock - (nuke.dropped or Lab.clock)) / 7, 0, 1)
+    if nuke.model.Parent then
+        local fall = 2600 * (1 - progress) * (1 - progress)
+        nuke.model:PivotTo(CFrame.new(Lab.origin + V(math.sin(progress * 9) * 12, 340 + fall, math.cos(progress * 7) * 12)) * CFrame.Angles(math.rad(14), 0, 0))
+    end
+    if nuke.beacon.Parent then nuke.beacon.Transparency = 0.45 + math.abs(math.sin(Lab.clock * 3)) * 0.4 end
+    local body = nuke.model.PrimaryPart
+    if body and body.Parent then
+        local light = body:FindFirstChildOfClass("PointLight")
+        if not light then light = Instance.new("PointLight"); light.Color, light.Brightness, light.Range = C(255, 88, 62), 4, 60; light.Parent = body end
+    end
+    if progress >= 1 then Lab.detonateNuke() end
+end
+function Lab.scorch(p)
+    if not p.Parent then return end
+    p.Anchored = false
+    pcall(function() p:SetNetworkOwner(nil) end)
+    p.AssemblyLinearVelocity = V(rng:NextNumber(-60, 60), rng:NextNumber(10, 70), rng:NextNumber(-60, 60))
+    p.AssemblyAngularVelocity = V(rng:NextNumber(-8, 8), rng:NextNumber(-8, 8), rng:NextNumber(-8, 8))
+    p.Color = C(26, 22, 20)
+    p.Material = Enum.Material.CorrodedMetal
+    p.CanCollide, p.CanTouch, p.CanQuery = false, false, false
+    TweenService:Create(p, TweenInfo.new(2.6), {Transparency = 1}):Play()
+    Debris:AddItem(p, 9)
+end
+function Lab.smoke(position, count)
+    for _ = 1, count or 4 do
+        local puff = Lab.part(Lab.effectsFolder, "Smoke", V(rng:NextNumber(3, 6), rng:NextNumber(3, 6), rng:NextNumber(3, 6)), CFrame.new(position + V(rng:NextNumber(-5, 5), rng:NextNumber(0, 4), rng:NextNumber(-5, 5))), C(64, 64, 66))
+        puff.Shape = Enum.PartType.Ball
+        puff.Transparency = 0.45
+        TweenService:Create(puff, TweenInfo.new(1.6), {Size = puff.Size + V(9, 9, 9), Transparency = 1}):Play()
+        Debris:AddItem(puff, 1.7)
+    end
+end
+function Lab.telegraph(points)
+    local overlay = Instance.new("Folder")
+    overlay.Name = "NukeTelegraph"
+    overlay.Parent = Lab.effectsFolder
+    for _ = 1, 320 do
+        local dot = Instance.new("Part")
+        dot.Name, dot.Anchored, dot.CanCollide, dot.CanTouch, dot.CanQuery = "NukeDot", true, false, false, false
+        dot.Size, dot.Material, dot.Color, dot.Transparency = V(7.4, 0.22, 7.4), Enum.Material.Neon, C(255, 62, 38), 0.25
+        dot.Parent = overlay
+        Debris:AddItem(dot, 10)
+        table.insert(points, dot.CFrame)
+    end
+    task.spawn(function()
+        for i = 0, 15 do
+            local on = i % 2 == 0
+            for _, dot in ipairs(overlay:GetChildren()) do
+                if dot:IsA("BasePart") then
+                    dot.Transparency = on and 0.12 or 0.72
+                    dot.Color = on and C(255, 84, 52) or C(255, 216, 92)
+                end
+            end
+            task.wait(0.2)
+        end
+    end)
+end
+function Lab.detonateNuke()
+    if Lab.nukeDetonated then return end
+    Lab.nukeDetonated = true
+    if Lab.nuke then Lab.nuke.state = "done" end
+    Lab.nukeAt = Lab.clock
+    Lab.shake(Lab.origin, 1.2, 9)
+    Lab.playSound(Lab.origin, "rbxassetid://138186576", 1, 0.5, 2200, 12)
+    for _ = 1, 16 do
+        local fire = Lab.part(Lab.effectsFolder, "NukeFire", V(34, 34, 34), CFrame.new(Lab.origin + V(rng:NextNumber(-60, 60), rng:NextNumber(6, 24), rng:NextNumber(-60, 60))), rng:NextNumber() < 0.5 and C(255, 156, 62) or C(255, 214, 124), Enum.Material.Neon)
+        fire.Shape = Enum.PartType.Ball
+        fire.Transparency = 0.12
+        Debris:AddItem(fire, 6.5)
+    end
+    local ring = Lab.part(Lab.effectsFolder, "NukeRing", V(2, 2, 2), CFrame.new(Lab.origin + V(0, 3, 0)), C(255, 214, 150), Enum.Material.Neon)
+    ring.Shape = Enum.PartType.Cylinder
+    ring.CFrame = CFrame.new(Lab.origin + V(0, 3, 0)) * CFrame.Angles(0, 0, math.pi / 2)
+    TweenService:Create(ring, TweenInfo.new(2.6), {Size = V(2, Lab.module.blastRadius * 2, Lab.module.blastRadius * 2), Transparency = 1}):Play()
+    local light = Instance.new("PointLight")
+    light.Color, light.Brightness, light.Range = C(255, 192, 116), 6, 240
+    light.Parent = ring
+    Debris:AddItem(ring, 3)
+    for _, p in ipairs(Lab.outer or {}) do if p.Parent then Lab.scorch(p) end end
+    for _, p in ipairs(Lab.breakables or {}) do if p.Parent then Lab.scorch(p) end end
+    local monster = Lab.monster
+    if monster then
+        Lab.monster = nil
+        if monster.model.Parent then
+            for _, p in ipairs(monster.model:GetDescendants()) do
+                if p:IsA("BasePart") then TweenService:Create(p, TweenInfo.new(1.2), {Transparency = 1}):Play() end
+            end
+            Debris:AddItem(monster.model, 1.4)
+        end
+    end
+    Lab.shield, Lab.hull = 0, 0
+    Lab.setCombo(false)
+    Lab.alarmLevel, Lab.alarm = 0, nil
+    Lab.laboratory = false
+    Lab.notice("ЯДЕРНЫЙ УДАР. Комплекс уничтожен, монстр испарился. Синяя кнопка восстановит лабораторию.")
+    task.delay(0.4, function()
+        local pile = Lab.part(Lab.effectsFolder, "MushroomCloud", V(46, 46, 46), CFrame.new(Lab.origin + V(0, 24, 0)), C(255, 196, 138), Enum.Material.Neon)
+        pile.Shape = Enum.PartType.Ball
+        pile.Transparency = 0.3
+        TweenService:Create(pile, TweenInfo.new(1.8), {Size = V(210, 210, 210), Transparency = 0.82}):Play()
+        Debris:AddItem(pile, 2.2)
+    end)
+    task.delay(0.8, function()
+        local smoke = Lab.part(Lab.effectsFolder, "NukeSmoke", V(160, 60, 160), CFrame.new(Lab.origin + V(0, 12, 0)), C(68, 66, 66), Enum.Material.Concrete)
+        smoke.Shape = Enum.PartType.Ball
+        smoke.Transparency = 0.55
+        Debris:AddItem(smoke, 9)
+    end)
+    task.delay(1.2, function()
+        for _, lamp in ipairs(Lab.alarmLamps or {}) do
+            if lamp.Parent then
+                lamp.Material = Enum.Material.Glass
+                lamp.Color = C(40, 40, 40)
+                local light = lamp:FindFirstChildOfClass("PointLight")
+                if light then light.Enabled = false end
+            end
+        end
+        if Lab.siren and Lab.siren.Parent then Lab.siren.Transparency = 1 end
+    end)
+end
+function Lab.endAll()
+    Lab.state, Lab.policeState = "secured", "secured"
+    Lab.monster, Lab.cars, Lab.officers, Lab.shield = nil, {}, {}, 0
+    Lab.setCombo(false)
+    Lab.alarm, Lab.alarmLevel, Lab.rocket, Lab.escapePlayers = nil, 0, nil, {}
+    if not Lab.nuke or Lab.nuke.state ~= "falling" then Lab.nuke = nil end
+    Lab.needsReset = true
+    for _, player in ipairs(Players:GetPlayers()) do
+        player:SetAttribute("BlueSheltered", nil)
+        player:SetAttribute("BlueShelterUntil", nil)
+    end
+    Lab.renderPanels()
+end
+function Lab.car(index, route)
     local model = Instance.new("Model")
     model.ModelStreamingMode = Enum.ModelStreamingMode.Persistent
-    model.Name = "PoliceCar_" .. index; model.Parent = Lab.actorsFolder
-    local point = Lab.origin + V(index == 1 and -15 or 15, 0, 166)
+    model.Name = "PoliceCar_" .. index
+    model.Parent = Lab.actorsFolder
+    local point = Lab.origin + V(route == "outer" and -18 or (index == 1 and -15 or 15), 0, 168)
     local root = Lab.part(model, "VehicleRoot", V(8, 2.7, 14), CFrame.new(point + V(0, 2, 0)), C(228, 233, 232), Enum.Material.Metal)
     model.PrimaryPart = root
     Lab.part(model, "PoliceStripe", V(8.1, 0.9, 14.1), CFrame.new(point + V(0, 2.1, 0)), C(49, 88, 151), Enum.Material.Metal)
@@ -4145,73 +4713,440 @@ function Lab.car(index)
     Lab.part(model, "Roof", V(7.3, 0.3, 7.4), CFrame.new(point + V(0, 6.1, -0.6)), C(218, 227, 230), Enum.Material.Metal)
     local blue = Lab.part(model, "BlueSiren", V(2, 0.6, 1), CFrame.new(point + V(-1.4, 6.6, -0.5)), C(82, 155, 255), Enum.Material.Neon)
     local red = Lab.part(model, "RedSiren", V(2, 0.6, 1), CFrame.new(point + V(1.4, 6.6, -0.5)), C(243, 93, 78), Enum.Material.Neon)
-    for _, x in ipairs({-4.1, 4.1}) do for _, z in ipairs({-4.5, 4.5}) do
-        local wheel = Lab.part(model, "Wheel", V(1.1, 3.1, 3.1), CFrame.new(point + V(x, 1.4, z)), C(36, 45, 55)); wheel.Shape = Enum.PartType.Cylinder
-    end end
-    return {model = model, root = root, index = index, position = point + V(0, 2, 0), target = Lab.origin + V(index == 1 and -15 or 15, 2, 55), blue = blue, red = red, arrived = false}
+    local headlamp = Instance.new("SpotLight")
+    headlamp.Name, headlamp.Face, headlamp.Brightness, headlamp.Range, headlamp.Angle, headlamp.Color = "Headlamp", Enum.NormalId.Front, 3, 90, 70, C(255, 246, 214)
+    headlamp.Parent = root
+    for _, x in ipairs({-4.1, 4.1}) do
+        for _, z in ipairs({-4.5, 4.5}) do
+            local wheel = Lab.part(model, "Wheel", V(1.1, 3.1, 3.1), CFrame.new(point + V(x, 1.4, z)), C(36, 45, 55))
+            wheel.Shape = Enum.PartType.Cylinder
+        end
+    end
+    local target = Lab.origin + V(route == "outer" and -28 or (index == 1 and -16 or 16), 2, 52)
+    return {model = model, root = root, index = index, position = point + V(0, 2, 0), target = target, blue = blue, red = red, arrived = false, route = route or "inner"}
 end
 function Lab.dispatchPolice()
-    if Lab.policeState ~= "none" or not Lab.monster or Lab.monster.hp <= 0 then return end
+    if Lab.policeState ~= "none" or not Lab.monster or Lab.state ~= "monster" then return end
     Lab.policeState, Lab.policeDispatchAt = "dispatched", Lab.clock
-    Lab.notice("Сигнал эвакуации принят. Полиция направляется в лабораторию.")
+    Lab.alarmLevel = math.max(Lab.alarmLevel or 0, 3)
+    Lab.alarm = {kind = "police", text = "Полиция вызвана. Ехать 7 секунд.", at = Lab.clock}
+    Lab.notice("[ТРЕВОГА 3] Полиция вызвана. Три машины выехали к лаборатории.")
+    Lab.playSound(Lab.origin + V(0, 0, 168), "rbxassetid://131961136", 0.85, 1, 900, 12)
+    Lab.renderPanels()
 end
 function Lab.updatePolice(dt)
-    if Lab.policeState == "dispatched" and Lab.clock - Lab.policeDispatchAt >= 7 then
+    if Lab.policeState == "dispatched" and Lab.clock - (Lab.policeDispatchAt or 0) >= 7 then
         Lab.policeState = "driving"
-        Lab.cars = {Lab.car(1), Lab.car(2)}
+        Lab.cars = {Lab.car(1, "inner"), Lab.car(2, "inner"), Lab.car(3, "outer")}
+        Lab.playSound(Lab.origin + V(0, 0, 120), "rbxassetid://131961136", 0.8, 1, 800, 8)
     end
     local arrived = 0
-    for _, car in ipairs(Lab.cars) do
+    for _, car in ipairs(Lab.cars or {}) do
         if car.model.Parent then
             local delta = car.target - car.position
             if not car.arrived then
-                if delta.Magnitude > 0.05 then car.position = car.position + delta.Unit * math.min(delta.Magnitude, 20 * dt) end
-                if (car.target - car.position).Magnitude < 1 then car.arrived = true end
+                if delta.Magnitude > 0.05 then car.position = car.position + delta.Unit * math.min(delta.Magnitude, 26 * dt) end
+                if (car.target - car.position).Magnitude < 1.2 then car.arrived = true end
             end
-            car.model:PivotTo(CFrame.new(car.position))
+            local facing = car.target - car.position
+            car.model:PivotTo(CFrame.lookAt(car.position, car.position + (facing.Magnitude > 0.5 and facing.Unit or V(0, 0, -1))))
             car.blue.Transparency = math.floor(Lab.clock * 2) % 2 == 0 and 0 or 0.65
             car.red.Transparency = math.floor(Lab.clock * 2) % 2 == 0 and 0.65 or 0
             if car.arrived then arrived = arrived + 1 end
         end
     end
-    if Lab.policeState == "driving" and arrived == 2 then
+    if Lab.policeState == "driving" and Lab.cars and #Lab.cars > 0 and arrived >= #Lab.cars then
         Lab.policeState = "fighting"
-        for i = 1, 4 do Lab.officers[i] = Lab.actor("PoliceOfficer_" .. i, Lab.origin + V(-25 + i * 10, 0.5, 48), false) end
-        Lab.notice("Полиция прибыла. Патруль сдерживает монстра; продолжайте эвакуацию.")
+        for i = 1, 6 do
+            local side = i % 2 == 0 and 1 or -1
+            Lab.officers[i] = Lab.actor("PoliceOfficer_" .. i, Lab.origin + V(side * (10 + (i % 3) * 11), 0.5, 42 - (i % 3) * 4), false)
+        end
+        Lab.notice("[ПОЛИЦИЯ] Патруль на месте. Офицеры открыли огонь по монстру.")
+        Lab.sensor("police", "Полиция прибыла и стреляет. Монстр пока не обращает на них внимания.", 0, false)
     end
     local monster = Lab.monster
-    if Lab.policeState ~= "fighting" or not monster or monster.hp <= 0 then return end
+    if Lab.policeState ~= "fighting" or not monster or not monster.model.Parent then return end
     local alive = 0
     for i, officer in ipairs(Lab.officers) do
         if officer.hp > 0 and officer.model.Parent then
             alive = alive + 1
             local delta = V(monster.position.X - officer.position.X, 0, monster.position.Z - officer.position.Z)
             local distance = delta.Magnitude
-            if distance > 0.1 then
+            if distance > 16 then
                 officer.facing = delta.Unit
-                if distance > 25 then officer.position = officer.position + delta.Unit * math.min(8 * dt, distance - 25) end
-            end
-            Lab.pose(officer, distance > 25)
-            if Lab.clock >= officer.nextShot then
-                officer.nextShot = Lab.clock + 0.7 + (i % 2) * 0.1
+                officer.position = officer.position + delta.Unit * math.min(9.4 * dt, distance - 16)
+            elseif distance > 0.1 then officer.facing = delta.Unit end
+            Lab.pose(officer, distance > 16)
+            if Lab.clock >= (officer.nextShot or 0) then
+                officer.nextShot = Lab.clock + 0.62 + (i % 2) * 0.09
                 local from = officer.position + V(0, 4.5, 0)
-                local target = monster.position + V(0, 10, 0)
-                local params = RaycastParams.new(); params.FilterType = Enum.RaycastFilterType.Include; params.FilterDescendantsInstances = {Lab.map.Structures}
+                local target = monster.position + V(0, 8, 0)
+                local params = RaycastParams.new()
+                params.FilterType = Enum.RaycastFilterType.Include
+                params.FilterDescendantsInstances = {Lab.map.Structures}
                 local hit = workspace:Raycast(from, target - from, params)
                 local endpoint = hit and hit.Position or target
                 local length = (endpoint - from).Magnitude
                 if length > 0.1 then
-                    local beam = Lab.part(Lab.effectsFolder, "PolicePulse", V(0.12, 0.12, length), CFrame.lookAt((from + endpoint) / 2, endpoint), C(145, 211, 248), Enum.Material.Neon)
+                    local beam = Lab.part(Lab.effectsFolder, "PolicePulse", V(0.16, 0.16, length), CFrame.lookAt((from + endpoint) / 2, endpoint), C(150, 214, 255), Enum.Material.Neon)
                     Debris:AddItem(beam, 0.16)
                 end
-                if hit then Lab.breakPart(hit.Instance, from) else Lab.hitMonster(17) end
+                if not hit then Lab.hitMonster(17) end
             end
         end
     end
-    if alive == 0 then
+    for i, officer in ipairs(Lab.officers) do
+        if officer.hp > 0 and officer.model.Parent and (monster.position - officer.position).Magnitude < 12 then
+            officer.hp = 0
+            for _, p in ipairs(officer.model:GetDescendants()) do
+                if p:IsA("BasePart") then
+                    p.Anchored = false
+                    p.CanCollide = false
+                    local direction = p.Position - monster.position
+                    p.AssemblyLinearVelocity = (direction.Magnitude > 0.1 and direction.Unit or V(0, 1, 0)) * 24 + V(0, 16, 0)
+                end
+            end
+            Debris:AddItem(officer.model, 3)
+            local chomp = Lab.part(Lab.effectsFolder, "MonsterChomp", V(6, 6, 6), CFrame.new(officer.position + V(0, 5, 0)), C(255, 82, 64), Enum.Material.Neon)
+            chomp.Shape = Enum.PartType.Ball
+            chomp.Transparency = 0.3
+            TweenService:Create(chomp, TweenInfo.new(0.5), {Size = V(16, 16, 16), Transparency = 1}):Play()
+            Debris:AddItem(chomp, 0.6)
+            Lab.notice("[МОНСТР] Объект-13 съел полицейского. Офицеры в панике.")
+            Lab.sensor("monster", "Монстр ест полицию. Ограждение комплекса держится, а вот нервы — нет.", 2, false)
+        end
+    end
+    if #Lab.officers > 0 and alive == 0 then
+        Lab.policeState = "defeated"
         Lab.officers = {}
-        for i = 1, 4 do Lab.officers[i] = Lab.actor("PoliceBackup_" .. i, Lab.origin + V(-25 + i * 10, 0.5, 49), false) end
-        Lab.notice("В лабораторию прибыло подкрепление.")
+        Lab.notice("[ПОЛИЦИЯ] Монстр съел весь патруль. Больше никто не приедет — жми ядерную кнопку и беги к ракете.")
+        Lab.sensor("police", "Полиция уничтожена. Монстр сыт, но лаборатория всё ещё стоит. Время ядерной кнопки.", 0, true)
+        Lab.renderPanels()
+    end
+end
+function Lab.renderPanels()
+    if Lab.policePrompt and Lab.policePrompt.Parent then
+        local police = Lab.policeState == "none" and "Вызвать полицию" or (Lab.policeState == "fighting" and "Полиция ведёт бой" or (Lab.policeState == "defeated" and "Полиция уничтожена" or "Полиция вызвана"))
+        if Lab.policePrompt.ActionText ~= police then Lab.policePrompt.ActionText = police end
+        Lab.policePrompt.Enabled = Lab.state == "monster" and Lab.policeState ~= "defeated"
+    end
+    if Lab.nukePrompt and Lab.nukePrompt.Parent then
+        local nuke = Lab.rocket and "Протокол «Пепел» запущен" or "ЯДЕРНАЯ БОМБА / РАКЕТА СПАСЕНИЯ"
+        if Lab.nukePrompt.ActionText ~= nuke then Lab.nukePrompt.ActionText = nuke end
+        Lab.nukePrompt.Enabled = Lab.state == "monster" and not Lab.rocket
+    end
+end
+function Lab.callPolice(player, profile)
+    if Lab.state ~= "monster" or not Lab.monster then Progress.notice(profile, "Полиция приедет только после появления монстра. Сначала нажми красную кнопку."); return end
+    if Lab.policeState ~= "none" then Progress.notice(profile, Lab.policeState == "fighting" and "Полиция уже на месте и стреляет." or "Полиция уже вызвана. Жди сирену."); return end
+    Lab.dispatchPolice()
+    Progress.notice(profile, "Вызов принят: полиция приедет через 7 секунд.")
+    refreshHUD(player, true)
+end
+function Lab.callNuke(player, profile)
+    if Lab.rocket then Progress.notice(profile, "Протокол «Пепел» уже запущен. Спасайся ракетой!"); return end
+    if Lab.state ~= "monster" or not Lab.monster then Progress.notice(profile, "Ядерная кнопка активна только во время вторжения."); return end
+    Lab.goForNuke()
+    Progress.notice(profile, "ЯДЕРНЫЙ ПРОТОКОЛ АКТИВИРОВАН. Ракета спасения на площадке справа: жми E!")
+    refreshHUD(player, true)
+end
+function Lab.spawnLabel(gui, text, position, size, fontSize, color)
+    local label = Instance.new("TextLabel")
+    label.BackgroundTransparency = 1
+    label.Font, label.TextSize, label.TextWrapped = Enum.Font.GothamBold, fontSize or 24, true
+    label.TextColor3, label.TextStrokeTransparency = color or C(255, 94, 72), 0.35
+    label.Text, label.Position, label.Size = text, position, size
+    label.Parent = gui
+    return label
+end
+function Lab.buildRocketModel()
+    local model = Instance.new("Model")
+    model.Name = "RescueRocket"
+    model.ModelStreamingMode = Enum.ModelStreamingMode.Persistent
+    model:SetAttribute("LabRocket", true)
+    model.Parent = Lab.effectsFolder
+    local origin = Lab.origin + V(56, 0, 92)
+    local hull = Lab.part(model, "RocketHull", V(13, 56, 13), CFrame.new(origin + V(0, 31, 0)), C(226, 231, 236), Enum.Material.Metal)
+    hull.Shape = Enum.PartType.Cylinder
+    hull.CFrame = CFrame.new(origin + V(0, 31, 0)) * CFrame.Angles(0, 0, math.pi / 2)
+    model.PrimaryPart = hull
+    local nose = Lab.part(model, "RocketNose", V(9, 13, 9), CFrame.new(origin + V(0, 68, 0)), C(239, 246, 250), Enum.Material.Metal)
+    nose.Shape = Enum.PartType.Ball
+    local band = Lab.part(model, "RocketBand", V(13.6, 3.4, 13.6), CFrame.new(origin + V(0, 42, 0)), C(255, 122, 74), Enum.Material.Neon)
+    band.Shape = Enum.PartType.Cylinder
+    band.CFrame = CFrame.new(origin + V(0, 42, 0)) * CFrame.Angles(0, 0, math.pi / 2)
+    for _, side in ipairs({-1, 1}) do
+        local fin = Lab.part(model, "RocketFin", V(1.2, 16, 9), CFrame.new(origin + V(side * 8, 8, 0)), C(239, 122, 84), Enum.Material.Metal)
+        fin.CFrame = fin.CFrame * CFrame.Angles(0, 0, side * 0.4)
+    end
+    local flame = Lab.part(model, "RocketFlame", V(6, 10, 6), CFrame.new(origin + V(0, -1, 0)), C(255, 165, 74), Enum.Material.Neon)
+    flame.Transparency = 0.3
+    local gui = Instance.new("BillboardGui")
+    gui.Name, gui.Size, gui.StudsOffset, gui.MaxDistance, gui.AlwaysOnTop = "RocketBoard", UDim2.fromOffset(360, 92), V(0, 52, 0), 600, true
+    gui.Adornee = hull
+    gui.Parent = hull
+    Lab.spawnLabel(gui, "РАКЕТА СПАСЕНИЯ / ПРОТОКОЛ ПЕПЕЛ", UDim2.fromScale(0, 0), UDim2.fromScale(1, 0.45), 20, C(255, 120, 90))
+    Lab.spawnLabel(gui, "Нажми E, чтобы сесть. База будет стёрта.", UDim2.fromScale(0, 0.46), UDim2.fromScale(1, 0.54), 13, C(255, 226, 196))
+    local prompt = Instance.new("ProximityPrompt")
+    prompt.ActionText, prompt.ObjectText, prompt.HoldDuration, prompt.MaxActivationDistance = "Сесть в ракету", "ПРОТОКОЛ ПЕПЕЛ", 0.4, 14
+    prompt.KeyboardKeyCode, prompt.GamepadKeyCode = Enum.KeyCode.E, Enum.KeyCode.ButtonX
+    prompt.RequiresLineOfSight = false
+    prompt.Parent = hull
+    prompt.Triggered:Connect(function(player) Lab.boardRocket(player) end)
+    return model
+end
+function Lab.goForNuke()
+    if Lab.rocket then return end
+    if not Lab.monster or Lab.state ~= "monster" then Lab.notice("Ядерная эвакуация недоступна: монстр уже нейтрализован."); return end
+    Lab.alarmLevel = math.max(Lab.alarmLevel or 0, 4)
+    Lab.alarmKind = "nuke"
+    Lab.alarm = {kind = "nuke", text = "Протокол «Пепел» активирован.", at = Lab.clock}
+    Lab.notice("[ТРЕВОГА 4] Протокол «Пепел». Ракета спасения и ядерный заряд готовятся к старту.")
+    if Lab.alarmLabel then Lab.alarmLabel.Text = "ТРЕВОГА 4 / ПРОТОКОЛ «ПЕПЕЛ»" end
+    Lab.playSound(Lab.origin, "rbxassetid://138186576", 0.7, 1, 900, 9)
+    Lab.rocket = {model = Lab.buildRocketModel(), origin = Lab.origin + V(56, 0, 92), state = "ready", createdAt = Lab.clock}
+    Lab.rocket.model:PivotTo(CFrame.new(Lab.rocket.origin + V(0, 3, 0)))
+    Lab.escapePlayers = {}
+    Lab.nuke = Lab.buildNuke()
+    Lab.nukeDetonated = false
+    task.delay(Lab.module.rocketDelay, function()
+        if Lab.rocket then Lab.launchRocket() end
+    end)
+    Lab.renderPanels()
+end
+function Lab.buildNuke()
+    local model = Instance.new("Model")
+    model.Name = "NukePayload"
+    model.ModelStreamingMode = Enum.ModelStreamingMode.Persistent
+    model.Parent = Lab.effectsFolder
+    local body = Lab.part(model, "NukeBody", V(10, 26, 10), CFrame.new(Lab.origin + V(0, 3000, 0)), C(92, 154, 88), Enum.Material.Metal)
+    body.Shape = Enum.PartType.Cylinder
+    body.CFrame = CFrame.new(Lab.origin + V(0, 3000, 0)) * CFrame.Angles(0, 0, math.pi / 2)
+    model.PrimaryPart = body
+    for _, side in ipairs({-1, 1}) do
+        local fin = Lab.part(model, "NukeFin", V(1.4, 8, 7), CFrame.new(Lab.origin + V(side * 5, 3000, 0)), C(64, 122, 66), Enum.Material.Metal)
+        fin.CFrame = CFrame.new(Lab.origin + V(side * 5, 3000, 0)) * CFrame.Angles(0, 0, math.pi / 2)
+    end
+    local beacon = Lab.part(model, "NukeBeacon", V(10, 120, 10), CFrame.new(Lab.origin + V(0, 46, 0)), C(255, 58, 42), Enum.Material.Neon)
+    beacon.Shape = Enum.PartType.Cylinder
+    beacon.CFrame = CFrame.new(Lab.origin + V(0, 46, 0)) * CFrame.Angles(0, 0, math.pi / 2)
+    beacon.Transparency = 0.7
+    Lab.telegraph({})
+    return {model = model, beacon = beacon, state = "falling", dropped = Lab.clock}
+end
+function Lab.upgrade()
+    if not Lab.map or not Lab.map.Parent then return end
+    Lab.sensors = {}
+    Lab.laboratory = true
+    local function find(name) return Lab.map:FindFirstChild(name, true) end
+    Lab.core = find("ReactorCore")
+    Lab.coreLight = nil
+    if Lab.core then
+        local light = Lab.core:FindFirstChildOfClass("PointLight")
+        if not light then
+            light = Instance.new("PointLight")
+            light.Color, light.Brightness, light.Range = C(109, 236, 190), 1.6, 40
+            light.Parent = Lab.core
+        end
+        Lab.coreLight = light
+    end
+    Lab.breakables, Lab.windows, Lab.alarmLamps, Lab.alarmStrips, Lab.lampGlow, Lab.outer = {}, {}, {}, {}, {}, {}
+    for _, p in ipairs(Lab.map:GetDescendants()) do
+        if p:IsA("BasePart") then
+            if p:GetAttribute("LabBreakable") then table.insert(Lab.breakables, p) end
+            if p.Material == Enum.Material.Glass and horizontal(p.Position, Lab.origin) > 20 then
+                p:SetAttribute("LabWindow", true)
+                table.insert(Lab.windows, p)
+            end
+            if horizontal(p.Position, Lab.origin) > Lab.module.monsterRadius then table.insert(Lab.outer, p) end
+        end
+    end
+    -- Стеклянный купол по периметру: монстр стучит в него снаружи, стекло трескается, но не ломается.
+    for i = 1, 24 do
+        local angle = (i - 1) / 24 * math.pi * 2
+        local point = Lab.origin + V(math.cos(angle) * 85, 10.5, math.sin(angle) * 85)
+        local normal = V(math.cos(angle), 0, math.sin(angle))
+        local panel = Lab.part(Lab.map.Protected, "DomeGlass", V(21, 21, 0.8), CFrame.lookAt(point, point + normal), C(122, 196, 219), Enum.Material.Glass)
+        panel.Transparency = 0.58
+        panel.CanCollide = false
+        panel:SetAttribute("LabWindow", true)
+        table.insert(Lab.windows, panel)
+        local frame = Lab.part(Lab.map.Protected, "DomeFrame", V(1.4, 22, 1.4), CFrame.new(point), C(96, 132, 150), Enum.Material.Metal)
+        frame:SetAttribute("LabAnchor", true)
+    end
+    Lab.shield, Lab.hull = 1, 1
+    if Lab.core then
+        local shieldBall = Lab.part(Lab.map.Protected, "LabOuterShield", V(196, 196, 196), CFrame.new(Lab.origin + V(0, 5, 4)), C(138, 214, 255), Enum.Material.ForceField)
+        shieldBall.Shape = Enum.PartType.Ball
+        shieldBall.Transparency = 0.58
+        shieldBall:SetAttribute("LabOuterShield", true)
+        Lab.shieldBall = shieldBall
+        for i = 1, 8 do
+            local angle = (i - 1) / 8 * math.pi * 2
+            local pillar = Lab.part(Lab.map.Protected, "LabAnchor", V(8, 34, 8), CFrame.new(Lab.origin + V(math.cos(angle) * 92, 17, math.sin(angle) * 70 + 4)), C(104, 158, 188), Enum.Material.Metal)
+            pillar:SetAttribute("LabAnchor", true)
+            local lamp = Lab.part(Lab.map.Protected, "LabAlarmLamp", V(4, 2.4, 4), CFrame.new(Lab.origin + V(math.cos(angle) * 92, 35, math.sin(angle) * 70 + 4)), C(255, 34, 26), Enum.Material.Neon)
+            lamp.Shape = Enum.PartType.Ball
+            lamp:SetAttribute("LabAlarmLamp", true)
+            local light = Instance.new("PointLight")
+            light.Color, light.Brightness, light.Range = C(255, 62, 48), 3.4, 44
+            light.Parent = lamp
+            table.insert(Lab.alarmLamps, lamp)
+            local glow = Instance.new("Highlight")
+            glow.Adornee = lamp
+            glow.FillTransparency, glow.OutlineTransparency = 0.62, 0.24
+            glow.FillColor, glow.OutlineColor = C(255, 58, 44), C(255, 120, 96)
+            glow.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+            glow.Enabled = false
+            glow.Parent = lamp
+            table.insert(Lab.lampGlow, glow)
+        end
+        for _, p in ipairs(Lab.map.Protected:GetDescendants()) do
+            if p:IsA("BasePart") and p.Name == "EscapeGuide" then
+                p.Color = C(255, 60, 46)
+                p:SetAttribute("LabHazard", true)
+                table.insert(Lab.alarmStrips, p)
+            end
+        end
+        local floorLine = Lab.part(Lab.map.Protected, "HazardLine", V(150, 0.14, 0.8), CFrame.new(Lab.origin + V(0, 0.2, 30)), C(255, 52, 40), Enum.Material.Neon)
+        floorLine:SetAttribute("LabHazard", true)
+        table.insert(Lab.alarmStrips, floorLine)
+        local siren = Lab.part(Lab.map.Protected, "LabSiren", V(18, 8, 18), CFrame.new(Lab.origin + V(0, 44, 4)), C(255, 32, 28), Enum.Material.Neon)
+        siren.Shape = Enum.PartType.Ball
+        siren.Transparency = 0.12
+        siren:SetAttribute("LabSiren", true)
+        siren.CanCollide = false
+        Lab.siren = siren
+        local gui = Instance.new("BillboardGui")
+        gui.Name, gui.Size, gui.StudsOffset, gui.MaxDistance, gui.AlwaysOnTop = "AlarmBoard", UDim2.fromOffset(440, 96), V(0, 14, 0), 900, true
+        gui.Adornee = siren
+        gui.Parent = siren
+        Lab.alarmLabel = Lab.spawnLabel(gui, "ТРЕВОГА 0 / СИСТЕМА ГОТОВА", UDim2.fromScale(0, 0), UDim2.fromScale(1, 0.45), 20, C(255, 116, 92))
+        Lab.spawnLabel(gui, "МОНСТР СНАРУЖИ / БУНКЕР / ПОЛИЦИЯ / ЯДЕРНАЯ КНОПКА", UDim2.fromScale(0, 0.46), UDim2.fromScale(1, 0.54), 12, C(255, 206, 176))
+        local horn = Instance.new("Sound")
+        horn.Name, horn.Volume, horn.RollOffMaxDistance = "LabHorn", 0.8, 500
+        horn.Parent = siren
+        Lab.horn = horn
+        local bunkerDoor = Lab.part(Lab.map.Protected, "BunkerDoor", V(6.6, 8, 6.6), CFrame.new(Lab.origin + V(-88, 4, 66)), C(56, 214, 148), Enum.Material.Neon)
+        bunkerDoor:SetAttribute("LabDoor", true)
+        local bunker = Lab.part(Lab.map.Protected, "Bunker", V(16, 8, 12), CFrame.new(Lab.origin + V(-97, 4, 78)), C(58, 89, 102), Enum.Material.Metal)
+        local bunkerGui = Instance.new("BillboardGui")
+        bunkerGui.Name, bunkerGui.Size, bunkerGui.StudsOffset, bunkerGui.MaxDistance = "BunkerBoard", UDim2.fromOffset(300, 70), V(0, 8, 0), 320
+        bunkerGui.Adornee = bunker
+        bunkerGui.Parent = bunker
+        Lab.spawnLabel(bunkerGui, "БУНКЕР / МАСКА", UDim2.fromScale(0, 0), UDim2.fromScale(1, 0.5), 20, C(126, 240, 186))
+        Lab.spawnLabel(bunkerGui, "Надень маску: монстр не видит тебя 8 секунд.", UDim2.fromScale(0, 0.5), UDim2.fromScale(1, 0.5), 12, C(198, 236, 218))
+        local bunkerPrompt = Instance.new("ProximityPrompt")
+        bunkerPrompt.ActionText, bunkerPrompt.ObjectText, bunkerPrompt.HoldDuration, bunkerPrompt.MaxActivationDistance = "Надеть маску", "БУНКЕР / ПРОТОКОЛ 7", 0.3, 10
+        bunkerPrompt.KeyboardKeyCode, bunkerPrompt.GamepadKeyCode = Enum.KeyCode.E, Enum.KeyCode.ButtonX
+        bunkerPrompt.RequiresLineOfSight = false
+        bunkerPrompt.Parent = bunkerDoor
+        bunkerPrompt.Triggered:Connect(function(player)
+            local character, humanoid, root, profile = Lab.canUse(player, bunkerDoor)
+            if not character then return end
+            if Lab.state ~= "monster" then Progress.notice(profile, "Тревоги нет: бункер откроется, когда монстр выйдет из лаборатории."); return end
+            Lab.activateShelter(player, humanoid, root, profile)
+        end)
+        Lab.bunkerPrompt = bunkerPrompt
+        local policePanel = Lab.part(Lab.map.Protected, "PoliceCallPanel", V(3.4, 4, 3.4), CFrame.new(Lab.origin + V(-17, 4.6, 23)), C(78, 156, 255), Enum.Material.Neon)
+        policePanel:SetAttribute("LabHazard", true)
+        Lab.policePrompt = Lab.prompt(policePanel, "Вызвать полицию", function(player, _, _, profile) Lab.callPolice(player, profile) end)
+        Lab.policePrompt.HoldDuration = 0.8
+        local nukePanel = Lab.part(Lab.map.Protected, "NukePanel", V(3.4, 4, 3.4), CFrame.new(Lab.origin + V(17, 4.6, 23)), C(255, 196, 64), Enum.Material.Neon)
+        nukePanel:SetAttribute("LabHazard", true)
+        Lab.nukePrompt = Lab.prompt(nukePanel, "ЯДЕРНАЯ БОМБА / РАКЕТА СПАСЕНИЯ", function(player, _, _, profile) Lab.callNuke(player, profile) end)
+        Lab.nukePrompt.HoldDuration = 1
+    end
+    Lab.renderPanels()
+end
+
+function Lab.release(player)
+    if Lab.state ~= "idle" then Progress.notice(Progress.profiles[player], "Эксперимент уже запускался. Сначала восстанови комплекс синей кнопкой."); return end
+    if Lab.rocket or Lab.nukeDetonated then Progress.notice(Progress.profiles[player], "Комплекс уничтожен ядерным ударом. Восстанови лабораторию синей кнопкой."); return end
+    Lab.state = "monster"
+    Lab.releasePrompt.Enabled = false
+    Lab.awarded = {}
+    Lab.monsterSeen, Lab.sensors, Lab.windowVisits = false, {}, 0
+    Lab.health = math.max(700, (CONFIG.lab.monsterHealth or 560))
+    local door = Lab.map:FindFirstChild("TestCellDoor", true)
+    if door then door.CanCollide = false; door.Transparency = 0.92 end
+    for _, p in ipairs(Lab.breakables or {}) do if p.Parent and Lab.classify(p) ~= "outer" then Lab.glitch(p) end end
+    local angle = -math.pi / 2 + rng:NextNumber(-0.6, 0.6)
+    local spawnAt = Lab.origin + V(math.cos(angle) * (Lab.module.monsterRadius + 2), 4, 16 + math.sin(angle) * (Lab.module.monsterRadius + 2))
+    Lab.monster = Lab.buildMonster(spawnAt)
+    Lab.monster.nextSmash = Lab.clock + 2
+    Lab.monster.guard = spawnAt
+    Lab.alert("breach", "Капсула вскрыта. Объект-13 вышел из комплекса и стучит снаружи по стеклу.")
+    Lab.notice("ОБЪЕКТ-13 ВЫРВАЛСЯ! Ограждение трещит, тревога горит красным. Надень маску в бункере.")
+    Lab.playSound(spawnAt, "rbxassetid://1839502665", 1, 0.9, 700, 6)
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p:GetAttribute("BlueMode") == "laboratory" then p:SetAttribute("BlueShake", 0.6); p:SetAttribute("BlueShakeUntil", os.clock() + 1.2) end
+    end
+    Lab.renderPanels()
+    if Lab.releasePrompt then Lab.releasePrompt.Enabled = false end
+    refreshHUD(player, true)
+end
+function Lab.hitMonster(amount)
+    local monster = Lab.monster
+    if not monster or not monster.model.Parent then return end
+    -- Полиция бьёт по обшивке, но Объект-13 неуязвим: пули лишь злят его.
+    if monster.invulnerable then
+        if rng:NextNumber() < 0.35 then Lab.sparks(monster.position + V(0, 8, 0), 2, C(158, 220, 246)) end
+        if monster.heading then monster.heading.Text = "ОБЪЕКТ-13 / ПУЛИ НЕ БЕРУТ" end
+        return
+    end
+    if monster.hp <= 0 then return end
+    monster.hp = math.max(0, monster.hp - amount)
+    Lab.health = monster.hp
+    monster.model:SetAttribute("Health", monster.hp)
+    if monster.heading then monster.heading.Text = "ОБЪЕКТ-13 / " .. math.ceil(monster.hp) .. " HP" end
+    if rng:NextNumber() < 0.2 then Lab.sparks(monster.position + V(0, 8, 0), 3, C(158, 220, 246)) end
+    if monster.hp <= 0 then
+        Lab.state, Lab.policeState = "secured", "secured"
+        Lab.alarmLevel, Lab.alarmKind = 0, nil
+        Lab.setCombo(false)
+        if Lab.releasePrompt then Lab.releasePrompt.Enabled = false end
+        Lab.alert("clear", "Объект-13 отступил от стекла. Тревога отменена, комплекс в порядке.")
+        Lab.notice("Объект-13 скрылся за периметром. Синяя кнопка перезапустит эксперимент.")
+        Lab.playSound(monster.position, "rbxassetid://5801257793", 0.65, 1, 600, 6)
+        for _, p in ipairs(monster.model:GetDescendants()) do
+            if p:IsA("BasePart") then
+                p.Anchored = false
+                p.CanCollide, p.CanTouch, p.CanQuery = false, false, false
+                p.AssemblyLinearVelocity = V(rng:NextNumber(-5, 5), 4, rng:NextNumber(-5, 5))
+                TweenService:Create(p, TweenInfo.new(3), {Transparency = 1}):Play()
+            end
+        end
+        Debris:AddItem(monster.model, 3.2)
+        Lab.monster = nil
+        Lab.renderPanels()
+    end
+end
+function Lab.updateMonster(dt)
+    -- Совместимость: сценарий/старые вызовы. Реальный тик теперь один — Lab.tickLab.
+    if Lab.__insideTick then return end
+    Lab.updateThreats()
+end
+function Lab.tickLab()
+    if Lab.state == "monster" then
+        Lab.updateThreats()
+        Lab.updatePolice(0.1)
+        Lab.tickAlarm(0.1)
+        if Lab.comboActive then Lab.updateCombo() end
+        if Lab.releasePrompt and Lab.releasePrompt.Enabled then Lab.releasePrompt.Enabled = false end
+    end
+    -- Ракета и ядерный заряд доживают до конца даже если государство уже записало их в "безопасные".
+    if Lab.nuke and Lab.nuke.state == "falling" then Lab.nukeStep(0.1) end
+    if Lab.rocket and Lab.rocket.state == "launch" then Lab.updateRocket() end
+    -- Автовосстановление: только после того, как ядерный заряд действительно упал,
+    -- и с паузой, чтобы игрок успел увидеть гриб, кольцо и выжженный комплекс.
+    if Lab.needsReset and not (Lab.nuke and Lab.nuke.state == "falling") then
+        if not Lab.resetAt then Lab.resetAt = Lab.clock + 9 end
+        if Lab.clock >= (Lab.resetAt or math.huge) and Lab.map and Lab.map.Parent then
+            Lab.resetAt = nil
+            Lab.needsReset = false
+            Lab.reset()
+        end
     end
 end
 function Lab.releaseFlight(player)
@@ -4417,11 +5352,16 @@ function Lab.bindMap()
     local release = Lab.map:FindFirstChild("ReleaseButton", true)
     Lab.releasePrompt = Lab.prompt(release, "Создать монстра", function(player) Lab.release(player) end)
     Lab.releasePrompt.HoldDuration = 1.2
+    Lab.releasePrompt.Enabled = true
     local reset = Lab.map:FindFirstChild("RestoreButton", true)
     Lab.prompt(reset, "Восстановить лабораторию", function(player, _, _, profile)
-        if Lab.monster and Lab.monster.hp > 0 then Progress.notice(profile, "Сначала эвакуируйтесь. Полиция должна нейтрализовать монстра."); return end
+        if Lab.monster and Lab.monster.hp > 0 then Progress.notice(profile, "Сначала эвакуируйтесь. Полиция и ракета уже в деле."); return end
+        if Lab.rocket and Lab.rocket.state ~= "ready" then Progress.notice(profile, "Ракета уже уходит. Подожди отделения от комплекса."); return end
         Lab.reset()
     end)
+    Lab.module = Lab.module or {safeRadius = 190, monsterRadius = 88, smashMin = 2.2, smashMax = 3.4, rocketDelay = 3, rocketSpeed = 95, blastRadius = 170}
+    Lab.comboActive, Lab.laboratory = false, true
+    if Lab.upgrade then Lab.upgrade() end
 end
 function Lab.reset()
     for model, pod in pairs(Lab.pods) do if pod.state == "docked" then Lab.pods[model] = nil end end
@@ -4431,34 +5371,65 @@ function Lab.reset()
     replacement.Parent = world
     Lab.map = replacement
     Lab.actorsFolder:ClearAllChildren(); Lab.effectsFolder:ClearAllChildren()
+    for _, player in ipairs(Players:GetPlayers()) do
+        player:SetAttribute("BlueSheltered", nil)
+        player:SetAttribute("BlueShelterUntil", nil)
+        player:SetAttribute("BlueLaunchRocket", nil)
+        player:SetAttribute("BlueNukeProgress", nil)
+        player:SetAttribute("BlueLaunch", nil)
+    end
     Lab.state, Lab.policeState, Lab.monster, Lab.cars, Lab.officers, Lab.rubble = "idle", "none", nil, {}, {}, {}
+    Lab.alarm, Lab.alarmKind, Lab.alarmLevel, Lab.sensors = nil, nil, 0, {}
+    Lab.comboState, Lab.comboActive = nil, false
+    Lab.rocket, Lab.escapePlayers, Lab.nuke, Lab.nukeDetonated = nil, {}, nil, false
+    Lab.shield, Lab.hull = 1, 1
+    Lab.monsterSeen, Lab.monsterVisitAt, Lab.windowVisits = false, nil, 0
+    Lab.health = CONFIG.lab.monsterHealth
+    Lab.laboratory = true
+    Lab.resetAt, Lab.needsReset, Lab.nukeAt = nil, false, nil
     Lab.incident = Lab.incident + 1
     Lab.bindMap()
     for _, player in ipairs(Players:GetPlayers()) do
         if player:GetAttribute("BlueMode") == "laboratory" then Lab.enter(player)
-        elseif player:GetAttribute("BlueMode") == "space" then player.RespawnLocation = Lab.spawn end
+        elseif player:GetAttribute("BlueMode") == "space" then
+            if Lab.flights[player] then player.RespawnLocation = Lab.spawn
+            else
+                player:SetAttribute("BlueMode", "laboratory")
+                player:SetAttribute("BlueInCapsule", false)
+                player:SetAttribute("BlueFlightName", nil)
+                player.RespawnLocation = Lab.spawn
+                player:LoadCharacter()
+            end
+        end
     end
     previous:Destroy()
-    Lab.notice("Комплекс восстановлен. Красная кнопка снова доступна. Полёты в космосе не прерываются.")
+    Lab.notice("Комплекс восстановлен: тревога снята, броня и стекло целы. Красная кнопка снова доступна.")
 end
 function Lab.makePacket(player, packet)
     local mode = player:GetAttribute("BlueMode") or "laboratory"
     packet.gameMode, packet.unlimited, packet.map = mode, true, "Лаборатория-АЭС"
     packet.round, packet.total, packet.seconds, packet.progress = 0, 0, 0, 0
     packet.afk, packet.inLobby, packet.playing, packet.votes = false, false, true, {}
-    packet.lab = {state = Lab.state, police = Lab.policeState, monsterHealth = Lab.monster and math.ceil(Lab.monster.hp) or 0, origin = Lab.origin, canLeave = mode == "space" or not Lab.monster or Lab.monster.hp <= 0}
+    packet.lab = {state = Lab.state, police = Lab.policeState, monsterHealth = Lab.monster and math.ceil(math.max(0, math.min(Lab.health or Lab.monster.hp, 9999))) or 0, origin = Lab.origin, canLeave = mode == "space" or not Lab.monster, alarm = Lab.alarmKind or "none", alarmText = Lab.alarm and Lab.alarm.text or "", shield = math.floor((Lab.shield or 0) * 100), rocket = Lab.rocket and Lab.rocket.state or "none", nuke = Lab.nuke and Lab.nuke.state or "none", threat = Lab.comboState and Lab.comboState.hud.value or "ПЕРИМЕТР ЧИСТ", combo = Lab.comboActive and true or false, sheltered = player:GetAttribute("BlueSheltered") == true, launch = player:GetAttribute("BlueLaunch") or 0, nukeProgress = player:GetAttribute("BlueNukeProgress") or 0, inRocket = player:GetAttribute("BlueLaunchRocket") == true}
     local pod = Lab.flights[player]
-    if mode == "space" and pod then
+    if player:GetAttribute("BlueLaunchRocket") then
+        packet.phase, packet.title, packet.mode = "lab_rocket", "РАКЕТА СПАСЕНИЯ / ПРОТОКОЛ ПЕПЕЛ", "ROCKET"
+        packet.hint = "Держись: ракета уносит тебя на орбиту. Ядерный заряд падает на лабораторию."
+        packet.unlimited = false
+        packet.flight = {name = "RescueRocket", stage = "launch", distance = math.floor((player:GetAttribute("BlueLaunch") or 0) * 40), height = math.floor((player:GetAttribute("BlueLaunch") or 0) * 120)}
+    elseif mode == "space" and pod then
         packet.phase, packet.title, packet.mode = "space_" .. pod.state, pod.state == "cruise" and "ПОЛЁТ В КОСМОСЕ" or "КАПСУЛА ВЗЛЕТАЕТ", "SPACE"
         packet.hint = "Полёт не ограничен временем. Через меню можно посмотреть на лабораторию или добровольно вернуться."
         packet.flight = {name = pod.model.Name, stage = pod.state, distance = math.floor(pod.distance), height = math.floor(pod.model:GetPivot().Position.Y - Lab.origin.Y)}
     else
         packet.phase, packet.title, packet.mode = "lab_" .. Lab.state, "ЛАБОРАТОРИЯ-АЭС", "LAB"
-        if Lab.state == "idle" then packet.hint = "Здесь нет таймера и случайных бедствий. Красная кнопка создаёт монстра; капсулы отправляют в космос."
-        elseif Lab.state == "secured" then packet.hint = "Полиция уничтожила монстра. Синяя кнопка восстановит комплекс, не прерывая космические полёты."
-        elseif Lab.policeState == "fighting" then packet.hint = "Полиция ведёт бой. Бегите к капсулам и садитесь: запуск автоматический."
-        elseif Lab.policeState == "dispatched" or Lab.policeState == "driving" then packet.hint = "Полиция уже в пути. Бегите по зелёной дорожке к капсулам."
-        else packet.hint = "Монстр ломает комплекс. Доберись до капсулы и сядь, чтобы спастись в космосе." end
+        if Lab.state == "idle" then packet.hint = "Красная кнопка создаёт монстра. Он ударит в окно снаружи: стекло треснет, но комплекс не сломать. Полиция и ядерная кнопка на панелях у пульта."
+        elseif Lab.state == "secured" then packet.hint = "Угроза снята. Синяя кнопка восстановит комплекс, не прерывая космические полёты."
+        elseif Lab.policeState == "defeated" then packet.hint = "Монстр съел полицию. Жми ЯДЕРНУЮ кнопку у пульта и беги к ракете справа от капсул."
+        elseif Lab.policeState == "fighting" then packet.hint = "Полиция стреляет, но монстр сильнее. Надень маску в бункере и готовься к эвакуации."
+        elseif Lab.policeState == "dispatched" or Lab.policeState == "driving" then packet.hint = "Полиция уже в пути. Прячься в бункере или беги к капсулам."
+        elseif Lab.alarmKind == "nuke" then packet.hint = "Протокол «Пепел»: беги к ракете справа от капсул и жми E. Она улетит, а база будет стёрта."
+        else packet.hint = "Монстр стучит в стекло снаружи. Ограждение держит; надень маску в бункере или вызови полицию." end
     end
 end
 function Lab.initialize()
@@ -4467,6 +5438,8 @@ function Lab.initialize()
     Lab.fleet = Instance.new("Folder"); Lab.fleet.Name = "SpaceFlights"; Lab.fleet.Parent = world
     Lab.effectsFolder = Instance.new("Folder"); Lab.effectsFolder.Name = "LaboratoryEffects"; Lab.effectsFolder.Parent = world
     Lab.podTemplate = templates.laboratory.Capsules:FindFirstChild("Capsule_1"):Clone()
+    Lab.laboratory, Lab.health, Lab.alarmLevel, Lab.policeKilled = true, CONFIG.lab.monsterHealth, 0, false
+    Lab.resetAt, Lab.resetScheduled = nil, nil
     Lab.bindMap()
     task.spawn(function()
         local previous, brain, sync = os.clock(), 0, 0
@@ -4475,14 +5448,18 @@ function Lab.initialize()
             local dt = math.min(now - previous, 0.15); previous = now
             Lab.clock = Lab.clock + dt; brain = brain + dt; sync = sync + dt
             Lab.updateFlights(dt)
-            if brain >= 0.1 then Lab.updateMonster(brain); Lab.updatePolice(brain); brain = 0 end
+            if brain >= 0.1 then
+                -- Единственный тик лаборатории: tickLab сам зовёт угрозы, полицию, сирену, комбо и ядерный шаг.
+                Lab.tickLab()
+                brain = 0
+            end
             if sync >= 0.5 then
                 sync = 0
                 for _, player in ipairs(Players:GetPlayers()) do
                     if player:GetAttribute("BlueMode") ~= "classic" then
                         if player:GetAttribute("BlueMode") == "laboratory" then
                             local _, _, root = characterParts(player)
-                            if root and (root.Position.Y < Lab.origin.Y - 18 or horizontal(root.Position, Lab.origin) > 160) then Lab.enter(player) end
+                            if root and (root.Position.Y < Lab.origin.Y - 18 or horizontal(root.Position, Lab.origin) > 175) then Lab.enter(player) end
                         end
                         refreshHUD(player)
                     end
@@ -4526,7 +5503,7 @@ function Network.initialize()
             return
         elseif action == "classic" then
             if player:GetAttribute("BlueMode") == "classic" then return end
-            if player:GetAttribute("BlueMode") == "laboratory" and Lab.monster and Lab.monster.hp > 0 then Progress.notice(profile, "Пока монстр на свободе, путь спасения только через капсулу."); refreshHUD(player, true); return end
+            if player:GetAttribute("BlueMode") == "laboratory" and Lab.monster and Lab.monster.hp > 0 then Progress.notice(profile, "Пока монстр на свободе, путь спасения только через капсулу или ракету."); refreshHUD(player, true); return end
             if not characterParts(player) then return end
             Lab.releaseFlight(player)
             player:SetAttribute("BlueMode", "classic"); player:SetAttribute("BluePlaying", false); player:SetAttribute("BlueAFK", false)
@@ -4545,6 +5522,12 @@ function Network.initialize()
             Lobby.votes[player] = Lobby.options[index].id
             Lobby.updateVotes()
             Progress.notice(profile, "Голос принят: " .. Lobby.options[index].name)
+        elseif action == "police" then
+            if player:GetAttribute("BlueMode") ~= "laboratory" then return end
+            Lab.callPolice(player, profile)
+        elseif action == "nuke" then
+            if player:GetAttribute("BlueMode") ~= "laboratory" then return end
+            Lab.callNuke(player, profile)
         elseif action == "afk" then
             local afk = not player:GetAttribute("BlueAFK")
             player:SetAttribute("BlueAFK", afk); Lobby.votes[player] = nil; Lobby.updateVotes()
@@ -4872,6 +5855,9 @@ local GuiService = game:GetService("GuiService")
 local StarterGui = game:GetService("StarterGui")
 local RunService = game:GetService("RunService")
 local Lighting = game:GetService("Lighting")
+local TweenService = game:GetService("TweenService")
+local SoundService = game:GetService("SoundService")
+local Debris = game:GetService("Debris")
 local player = Players.LocalPlayer
 local playerGui = player:WaitForChild("PlayerGui")
 local old = playerGui:FindFirstChild("BlueHouseHUD")
@@ -5014,8 +6000,8 @@ renderMenu = function()
         textRow(string.format("Монеты: %d | Уровень: %d | Выживания: %d\n%s", data.coins or 0, data.level or 1, data.wins or 0, data.saveStatus or "Загрузка профиля..."), 68, C(161, 192, 218))
         if state.gameMode == "space" then
             textRow("Капсула продолжает полёт без ограничения времени. Возврат возможен только по твоему выбору.", 62, C(160, 203, 228))
-            local policeStatus = {none = "не вызвана", dispatched = "выезжает", driving = "в пути", fighting = "ведёт бой", secured = "монстр уничтожен"}
-            textRow("Полиция: " .. (policeStatus[state.lab and state.lab.police] or "на связи") .. ".\nЗдоровье монстра: " .. (state.lab and state.lab.monsterHealth or 0), 48, C(165, 202, 231))
+            local policeStatus = {none = "не вызвана", dispatched = "выезжает", driving = "в пути", fighting = "ведёт бой", defeated = "уничтожена монстром", secured = "монстр уничтожен"}
+            textRow("Полиция: " .. (policeStatus[state.lab and state.lab.police] or "на связи") .. ".\nОбъект-13: пули не берут. / ракета: " .. tostring(state.lab and state.lab.rocket or "none") .. " / заряд: " .. tostring(state.lab and state.lab.nuke or "none"), 48, C(165, 202, 231))
             actionRow(Space.view == "laboratory" and "Вернуть камеру к капсуле" or "Посмотреть на лабораторию и полицию", function()
                 Space.view = Space.view == "laboratory" and "flight" or "laboratory"
                 Space.lastCamera = nil; lastMenuKey = ""; renderMenu(); updateHeader()
@@ -5023,9 +6009,14 @@ renderMenu = function()
             actionRow("Вернуться в лабораторию", function() send("laboratory"); setOpen(false) end, state.ready)
             actionRow("Перейти к обычному выживанию", function() send("classic"); setOpen(false) end, state.ready)
         elseif state.gameMode == "laboratory" then
-            textRow("Это постоянная карта: без случайных бедствий, раундов и отсчёта. Эксперимент запускается красной кнопкой в комплексе.", 74, C(160, 203, 228))
+            textRow("Это постоянная карта: без случайных бедствий, раундов и отсчёта. Эксперимент запускается красной кнопкой в комплексе. Монстр бьёт в стекло снаружи, стекло трещит, но лаборатория неуязвима.", 80, C(160, 203, 228))
+            local lab = state.lab or {}
+            textRow("Тревога: " .. (lab.alarm ~= nil and lab.alarm ~= "none" and tostring(lab.alarm) or "СПОКОЙНО") .. " / " .. tostring(lab.alarmText or "Периметр чист.") .. "\nЩит комплекса: " .. tostring(lab.shield or 100) .. "% / Полиция: " .. tostring(lab.police or "none"), 62, C(217, 188, 170))
+            if lab.threat then textRow("Полиция: " .. tostring(lab.threat), 34, C(168, 204, 232)) end
+            actionRow("Вызвать полицию / задавить монстра", function() send("police") end, state.ready and lab.state == "monster" and lab.police == "none", 40)
+            actionRow("ЯДЕРНАЯ БОМБА / ракета спасения", function() send("nuke") end, state.ready and lab.state == "monster" and lab.rocket == "none", 40)
             actionRow("Обычное выживание / другие карты", function() send("classic"); setOpen(false) end, state.ready and state.lab and state.lab.canLeave)
-            if state.lab and not state.lab.canLeave then textRow("Монстр на свободе. Сначала спасись в капсуле или дождись полиции.", 52, C(234, 190, 123)) end
+            if state.lab and not state.lab.canLeave then textRow("Монстр на свободе. Спасись в капсуле, спрячься в бункере или жми ядерную кнопку и беги к ракете.", 52, C(234, 190, 123)) end
         elseif state.phase == "vote" then
             for index, option in ipairs(state.votes or {}) do
             actionRow(option.name .. "  /  " .. option.count .. " голосов", function() send("vote", {index = index, epoch = state.voteId}) end, state.ready and state.inLobby and not state.afk)
@@ -5123,13 +6114,25 @@ updateHeader = function()
         local distance = state.flight and state.flight.distance or 0
         if Space.view == "laboratory" then
             title.Text = "КАМЕРА ЛАБОРАТОРИИ"
-            summary.Text = "Монстр: " .. (state.lab and state.lab.monsterHealth or 0) .. " HP / полиция на связи"
+            summary.Text = "Объект-13 неуязвим / полиция на связи"
         else summary.Text = "Путь: " .. distance .. " студов / без таймера" end
         summary.TextColor3 = C(161, 203, 234)
     elseif state.gameMode == "laboratory" then
         local health = state.lab and state.lab.monsterHealth or 0
-        summary.Text = health > 0 and ("HP " .. math.ceil(hp) .. " / Монстр: " .. health .. " HP") or ("HP " .. math.ceil(hp) .. " / Свободная лаборатория")
-        summary.TextColor3 = health > 0 and C(243, 188, 123) or C(151, 210, 185)
+        local alarm = state.lab and state.lab.alarm or "none"
+        local alarmText = alarm == "monster" and "ТРЕВОГА 1: шорох" or (alarm == "breach" and "ТРЕВОГА 2: стекло треснуло" or (alarm == "police" and "ТРЕВОГА 3: полиция" or (alarm == "nuke" and "ТРЕВОГА 4: ПЕПЕЛ" or "Периметр чист")))
+        local shielded = player:GetAttribute("BlueSheltered") and " / МАСКА" or ""
+        local nukeState = state.lab and state.lab.nuke or "none"
+        if nukeState == "falling" then
+            summary.Text = "ЯДЕРНЫЙ ЗАРЯД В ВОЗДУХЕ / спасайся ракетой"
+            summary.TextColor3 = C(255, 102, 84)
+        elseif state.lab and state.lab.rocket ~= "none" then
+            summary.Text = "РАКЕТА СПАСЕНИЯ ГОТОВА / жми E у площадки справа"
+            summary.TextColor3 = C(255, 186, 128)
+        else
+            summary.Text = "HP " .. math.ceil(hp) .. " / " .. alarmText .. (health > 0 and " / ОБЪЕКТ-13: ПУЛИ НЕ БЕРУТ" or "") .. shielded
+            summary.TextColor3 = health > 0 and C(243, 188, 123) or C(151, 210, 185)
+        end
     elseif state.playing then
         local condition = state.alert and string.format("УДАР %.1fс", state.alert) or (state.protection or "")
         summary.Text = string.format("%d/%d | HP %d | %s", state.round or 1, state.total or 20, math.ceil(hp), condition)
@@ -5406,6 +6409,168 @@ RunService.RenderStepped:Connect(function(dt)
         end
     end
     routeGlow.Adornee, routeGlow.Enabled = ladder, ladder ~= nil
+end)
+-- Хоррор-эффекты лаборатории: напряжение, тряска экрана, погоня, свет ракеты и вспышка ядерного удара.
+local LabFx = {flicker = 0, letterbox = 0, ring = 0, pulse = 0, nukeAt = -100, chase = nil, chaseUntil = 0, lastChase = 0}
+local labVignette = nil
+local labFlash = make("Frame", {Name = "LabFlash", Size = UDim2.fromScale(1, 1), BackgroundColor3 = C(255, 236, 214), BackgroundTransparency = 1, Visible = false, ZIndex = 40}, root)
+local labLetterTop = make("Frame", {Name = "LabLetterTop", Size = UDim2.new(1, 0, 0, 0), Position = UDim2.fromOffset(0, 0), BackgroundColor3 = C(3, 6, 9), BorderSizePixel = 0, Visible = false, ZIndex = 38}, root)
+local labLetterBottom = make("Frame", {Name = "LabLetterBottom", Size = UDim2.new(1, 0, 0, 0), AnchorPoint = Vector2.new(0, 1), Position = UDim2.fromScale(0, 1), BackgroundColor3 = C(3, 6, 9), BorderSizePixel = 0, Visible = false, ZIndex = 38}, root)
+local labRed = make("Frame", {Name = "LabAlarmWash", Size = UDim2.fromScale(1, 1), BackgroundColor3 = C(255, 38, 28), BackgroundTransparency = 1, Visible = false, ZIndex = 30}, root)
+local labTitle = label(root, "", 34, C(232, 242, 255))
+labTitle.Font, labTitle.TextXAlignment = Enum.Font.GothamBlack, Enum.TextXAlignment.Center
+labTitle.AnchorPoint = Vector2.new(0.5, 0.5)
+labTitle.Position = UDim2.fromScale(0.5, 0.42)
+labTitle.Size = UDim2.new(1, -30, 0, 54)
+labTitle.Visible = false
+labTitle.ZIndex = 41
+local labSub = label(root, "", 14, C(255, 198, 170))
+labSub.TextXAlignment = Enum.TextXAlignment.Center
+labSub.AnchorPoint = Vector2.new(0.5, 0)
+labSub.Position = UDim2.fromScale(0.5, 0.42)
+labSub.Size = UDim2.new(1, -30, 0, 24)
+labSub.Visible = false
+labSub.ZIndex = 41
+local labBarTrack = make("Frame", {Name = "RocketBar", AnchorPoint = Vector2.new(0.5, 0), Size = UDim2.fromOffset(340, 16), Position = UDim2.new(0.5, 0, 0.7, 0), BackgroundColor3 = C(15, 28, 40), BorderSizePixel = 0, Visible = false, ZIndex = 41}, root)
+roundCorners(labBarTrack, 6)
+local labBarFill = make("Frame", {Name = "Fill", Size = UDim2.fromScale(0, 1), BackgroundColor3 = C(255, 176, 86), BorderSizePixel = 0, ZIndex = 42}, labBarTrack)
+roundCorners(labBarFill, 6)
+local labBarText = label(labBarTrack, "", 11, C(24, 32, 44))
+labBarText.TextXAlignment, labBarText.ZIndex = Enum.TextXAlignment.Center, 43
+labBarText.Size = UDim2.fromScale(1, 1)
+local function setLetterbox(value)
+    if math.abs(LabFx.letterbox - value) < 0.01 then return end
+    LabFx.letterbox = value
+    labLetterTop.Size = UDim2.new(1, 0, 0, math.floor(44 * value))
+    labLetterBottom.Size = UDim2.new(1, 0, 0, math.floor(44 * value))
+    labLetterTop.Visible, labLetterBottom.Visible = value > 0.02, value > 0.02
+end
+local function showLabTitle(text, sub, seconds)
+    labTitle.Text, labSub.Text = text or "", sub or ""
+    labTitle.Visible, labSub.Visible = true, true
+    LabFx.titleUntil = os.clock() + (seconds or 3)
+end
+local labVignetteValue = Instance.new("ColorCorrectionEffect")
+labVignetteValue.Name = "LabVignette"
+labVignetteValue.TintColor = C(255, 206, 186)
+labVignetteValue.Contrast = 0.12
+labVignetteValue.Saturation = -0.18
+labVignetteValue.Enabled = false
+labVignetteValue.Parent = Lighting
+local labBlur = Instance.new("BlurEffect")
+labBlur.Name, labBlur.Size, labBlur.Enabled = "LabBlur", 0, false
+labBlur.Parent = Lighting
+game:GetService("RunService").RenderStepped:Connect(function(dt)
+    if not root.Parent then return end
+    local inLab = state.gameMode == "laboratory"
+    local shake = tonumber(player:GetAttribute("BlueShake")) or 0
+    local until_ = tonumber(player:GetAttribute("BlueShakeUntil")) or 0
+    local camera = workspace.CurrentCamera
+    local chase = LabFx.chase
+    local rootPart = player.Character and player.Character:FindFirstChild("HumanoidRootPart")
+    local dist = (chase and chase.PrimaryPart and rootPart) and (chase.PrimaryPart.Position - rootPart.Position).Magnitude or 999
+    local chaseActive = inLab and dist < 30
+    LabFx.pulse = LabFx.pulse + dt
+    if labVignetteValue then
+        local alive = inLab and state.lab and state.lab.alarm ~= "none"
+        local breath = (math.sin(LabFx.pulse * (chaseActive and 9 or 5)) * 0.5 + 0.5)
+        labVignetteValue.Enabled = alive and not lowQuality
+        labVignetteValue.Contrast = alive and (0.1 + breath * (chaseActive and 0.28 or 0.08)) or 0.12
+        labVignetteValue.TintColor = state.lab and state.lab.alarm == "nuke" and C(255, 176, 150) or C(255, 206, 186)
+        labBlur.Enabled = chaseActive and not lowQuality
+        labBlur.Size = chaseActive and (8 + breath * 6) or 0
+    end
+    if camera and inLab and shake > 0.02 and os.clock() < until_ then
+        camera.CFrame = camera.CFrame * CFrame.Angles(math.rad(math.random(-100, 100) / 100 * shake), math.rad(math.random(-100, 100) / 100 * shake), 0)
+    end
+    do
+        local trigger = inLab and state.lab ~= nil and state.lab.alarm ~= nil and state.lab.alarm ~= "none"
+        local target = trigger and math.clamp(1 - dist / 120, 0.35, 1) or 0
+        if math.abs(LabFx.letterbox - target) > 0.005 then
+            LabFx.letterbox = LabFx.letterbox + (target - LabFx.letterbox) * math.clamp(dt * 5, 0, 1)
+            local px = math.floor(46 * LabFx.letterbox)
+            labLetterTop.Size = UDim2.new(1, 0, 0, px)
+            labLetterBottom.Size = UDim2.new(1, 0, 0, px)
+            local visible = LabFx.letterbox > 0.02
+            labLetterTop.Visible, labLetterBottom.Visible = visible, visible
+        end
+        if trigger then
+            labRed.Visible = true
+            local redTarget = 0.78
+            if state.lab and state.lab.alarm == "nuke" then
+                labRed.BackgroundColor3 = C(255, 186, 120)
+                redTarget = 0.7
+            else
+                labRed.BackgroundColor3 = C(255, 38, 28)
+                redTarget = 0.78 + math.sin(LabFx.pulse * 6) * 0.08
+            end
+            labRed.BackgroundTransparency = labRed.BackgroundTransparency + (redTarget - labRed.BackgroundTransparency) * math.clamp(dt * 4, 0, 1)
+        elseif labRed.Visible then
+            labRed.BackgroundTransparency = labRed.BackgroundTransparency + (1 - labRed.BackgroundTransparency) * math.clamp(dt * 4, 0, 1)
+            if labRed.BackgroundTransparency > 0.99 then labRed.Visible = false end
+        end
+    end
+    if labTitle.Visible then
+        local left = (LabFx.titleUntil or 0) - os.clock()
+        local alpha = left > 1.2 and 0 or math.clamp(left / 1.2, 0, 1)
+        labTitle.TextTransparency, labSub.TextTransparency = 1 - alpha, 1 - alpha
+        if left <= 0 then labTitle.Visible, labSub.Visible = false, false end
+    end
+    do
+        local progress = math.clamp((state.lab and state.lab.nukeProgress) or 0, 0, 1)
+        local elapsed = (state.lab and state.lab.launch) or 0
+        local barActive = inLab and state.lab ~= nil and (progress > 0 or elapsed > 0 or (state.lab and (state.lab.inRocket or (state.lab.rocket and state.lab.rocket ~= "none"))))
+        local fill = progress > 0 and progress or math.clamp(elapsed / 3, 0, 1)
+        labBarTrack.Visible = barActive and true or false
+        if barActive then
+            labBarFill.Size = UDim2.fromScale(fill, 1)
+            labBarFill.BackgroundColor3 = progress > 0 and C(255, 96, 70) or C(255, 196, 96)
+            labBarText.Text = progress > 0 and ("ЯДЕРНЫЙ ЗАРЯД: " .. math.floor(progress * 100) .. "% / ЯДЕРНЫЙ УДАР") or ("РАКЕТА: СТАРТ / ВЫСОТА " .. math.floor(elapsed * 120) .. " М")
+            labBarText.TextColor3 = C(24, 32, 44)
+            if progress >= 0.999 and os.clock() - LabFx.nukeAt > 4 then
+                LabFx.nukeAt = os.clock()
+                labFlash.Visible = true
+                labFlash.BackgroundTransparency = 0
+                TweenService:Create(labFlash, TweenInfo.new(1.8), {BackgroundTransparency = 1}):Play()
+                player:SetAttribute("BlueShake", 0.9)
+                player:SetAttribute("BlueShakeUntil", os.clock() + 3)
+                showLabTitle("ЯДЕРНЫЙ УДАР", "Вспышка на горизонте. Комплекс стёрт, ты жив.", 3)
+                task.delay(1.9, function() labFlash.Visible = false end)
+            end
+        end
+    end
+    if inLab and not LabFx.chase then
+        local actors = world and world:FindFirstChild("LaboratoryActors")
+        local found = actors and actors:FindFirstChild("Object13")
+        if found and found.PrimaryPart then LabFx.chase = found end
+    end
+    if LabFx.chase and (not LabFx.chase.Parent or not LabFx.chase.PrimaryPart) then LabFx.chase = nil end
+    if inLab and LabFx.chase and rootPart then
+        local distance = (LabFx.chase.PrimaryPart.Position - rootPart.Position).Magnitude
+        if distance < 34 then
+            local strength = math.clamp((34 - distance) / 34, 0, 1) * 0.45
+            if strength > (tonumber(player:GetAttribute("BlueShake")) or 0) then
+                player:SetAttribute("BlueShake", strength)
+                player:SetAttribute("BlueShakeUntil", os.clock() + 0.35)
+            end
+            if distance < 22 and os.clock() - LabFx.lastChase > 7 then
+                LabFx.lastChase = os.clock()
+                local sound = Instance.new("Sound")
+                sound.SoundId, sound.Volume, sound.PlaybackSpeed = "rbxassetid://6446539151", 0.55, 0.72
+                sound.Parent = SoundService
+                sound:Play()
+                Debris:AddItem(sound, 3)
+                showLabTitle("ОНО РЯДОМ", "Не стой у стекла. Беги в бункер или к ракете.", 2.2)
+            end
+        end
+    end
+    if inLab and (state.lab and state.lab.alarm ~= "none") and not lowQuality then
+        if LabFx.flicker <= 0 then
+            LabFx.flicker = math.random(35, 140) / 100
+            Lighting.Brightness = math.random(5, 14) / 10
+            task.delay(math.random(5, 14) / 100, function() if root.Parent and state.gameMode ~= "space" then Lighting.Brightness = 1.1 end end)
+        else LabFx.flicker = LabFx.flicker - dt end
+    end
 end)
 task.spawn(function()
     world = workspace:WaitForChild("BlueHouse20")
